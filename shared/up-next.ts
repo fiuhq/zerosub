@@ -1,5 +1,5 @@
 import { capsAccount } from "./format";
-import type { AccountView, Usage, UsageWindow } from "./model";
+import { onCodexApiKey, type AccountView, type Usage, type UsageWindow } from "./model";
 
 /**
  * Up next: the order agents are given accounts in. Quota a window doesn't use before it resets is
@@ -66,7 +66,7 @@ export function compareUpNext(a: UpNextRank, b: UpNextRank): number {
 export const usable = (account: AccountView) => account.status === "ready" || account.status === "checking";
 
 /** Routing may put agents here by itself (server/routing.ts `canStandIn`): usable and not billed per use. */
-export const routable = (account: AccountView) => usable(account) && account.auth !== "api";
+export const routable = (account: AccountView) => usable(account) && account.auth !== "api" && !onCodexApiKey(account);
 
 /**
  * What a row says about routing. here: new agents and switches both go there. start: new agents

@@ -165,6 +165,19 @@ describe("upNextOrder", () => {
     ]);
   });
 
+  it("never picks a ChatGPT login on an OpenAI API key, which routing only uses when it is picked", () => {
+    const sub = view("codex-sub", 96, 50, { family: "codex" });
+    const key = view("codex-cli", 0, 0, { family: "codex", kind: "main", plan: "API key", usage: null });
+    expect(roles(upNextOrder([key, sub], NOW, undefined, SPREAD))).toEqual([
+      ["codex-sub", "here"],
+      ["codex-cli", null],
+    ]);
+    expect(roles(upNextOrder([key, sub], NOW, undefined, DEFAULT_FIRST))).toEqual([
+      ["codex-sub", "here"],
+      ["codex-cli", null],
+    ]);
+  });
+
   it("starts new agents on an API default when they aren't spread, as routing does", () => {
     const sub = view("claude-sub", 10, 50);
     const api = view("claude-api", 0, 0, { auth: "api", usage: null, isDefault: true });
