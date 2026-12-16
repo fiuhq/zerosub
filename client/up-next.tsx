@@ -42,7 +42,7 @@ function badge(account: AccountView, rank: UpNextRank, role: UpNextRole): { labe
   if (role === "here") return { label: "Agents go here", tone: "accent" };
   if (role === "start") return { label: "New agents start here", tone: "accent" };
   if (role === "switch") return { label: "Next on a switch", tone: "accent" };
-  if (account.auth === "api") return { label: "Only when picked", tone: "muted" };
+  if (!routable(account)) return { label: "Only when picked", tone: "muted" };
   return rank.tier === 2 ? { label: "Nearly full", tone: "warning" } : { label: "Ready", tone: "success" };
 }
 
