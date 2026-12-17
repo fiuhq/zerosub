@@ -634,7 +634,7 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
   // The project's account comes before the default and before spreading, but not before an account
   // chosen for this agent or one a limit or switch early moved it to, nor a thread that can't move.
   const dedicated = projectAccount(state, input.family, input.projectId);
-  if (dedicated && (!account || (binding?.source === "balance" && (input.portable || fresh)))) {
+  if (dedicated && (input.portable || fresh) && (!account || binding?.source === "balance")) {
     account = dedicated;
     if (!input.portable && bound?.id !== dedicated.id) bind = { accountId: dedicated.id, source: "thread", at };
   }
@@ -673,7 +673,7 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
       if (previous?.family !== input.family) return null;
       settled = previous;
     }
-    account = settled ?? preferred;
+    account = settled ?? dedicated ?? preferred;
     // A default set aside for another project yields to a shared account, when there is one.
     // It keeps an agent on the shared account it already runs on, so shifting usage doesn't move it.
     if (account && !settled && reserved.has(account.id)) {

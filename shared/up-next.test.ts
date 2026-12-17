@@ -123,6 +123,15 @@ describe("upNextOrder", () => {
     ]);
   });
 
+  it("starts new agents on an Antigravity gateway chosen as the default even while they are spread", () => {
+    const google = view("antigravity-google", 0, 32, { family: "antigravity" });
+    const gateway = view("antigravity-gateway", 0, 32, { family: "antigravity", auth: "api", isDefault: true });
+    expect(roles(upNextOrder([google, gateway], NOW, undefined, SPREAD))).toEqual([
+      ["antigravity-google", "switch"],
+      ["antigravity-gateway", "start"],
+    ]);
+  });
+
   it("follows the user's order before spare quota, with a full account after every open one", () => {
     const first = { ...team, priority: 1 };
     expect(roles(upNextOrder([max, first], NOW, undefined, SPREAD))).toEqual([

@@ -110,7 +110,8 @@ export function upNextOrder(
   const top = shared[0]?.account;
   const home = ranked.find(({ account, rank }) => account.isDefault && usable(account) && !kept(account) && !(lines && rank.tier === 2))?.account;
   const stuck = !autoSwitch && accounts.some((account) => account.isDefault && account.status === "limited");
-  const start = balanceNewAgents ? (top ?? home) : stuck ? undefined : (home ?? top);
+  const gatewayDefault = home?.family === "antigravity" && home.auth === "api";
+  const start = balanceNewAgents && !gatewayDefault ? (top ?? home) : stuck ? undefined : (home ?? top);
   const role = (account: AccountView): UpNextRole =>
     kept(account) ? "project" : account === start ? (start === top ? "here" : "start") : account === top ? "switch" : null;
   return [...shared, ...open.filter(({ account }) => kept(account)), ...ranked.filter(({ account }) => !routable(account))].map((row) => ({
