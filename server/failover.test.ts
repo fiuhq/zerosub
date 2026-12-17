@@ -5641,6 +5641,31 @@ describe("pending placements", () => {
     expect((await service.view(paseo as never)).pacedNext?.claude).toBe(HELLO);
   });
 
+  it("view never names an account kept for a project when the shared ones are nearly full", async () => {
+    const { service, paseo } = await setUp(
+      {
+        accounts: [account(MAIN, "work", "main"), account(HELLO, "personal", "managed"), account("claude-kept", "kept", "managed")] as never,
+        defaults: { claude: MAIN, codex: null, pi: null },
+        projects: [{ projectId: "p1", accountId: "claude-kept", name: null }],
+      },
+      () => {
+        throw new Error("unused");
+      },
+    );
+    service.setPreferences(preferences.schema.parse({ balanceNewAgents: true, autoSwitch: true }));
+    const at = (usedPercent: number) => ({
+      fetchedAt: new Date().toISOString(),
+      windows: [{ id: "five_hour", label: "5-hour", usedPercent, resetsAt: new Date(Date.now() + 2 * 60 * 60_000).toISOString(), minutes: 300 }],
+      error: null, cached: false, resets: null, credits: null,
+    });
+    const usage = (service as unknown as { usage: Map<string, unknown> }).usage;
+    usage.set(MAIN, at(85));
+    usage.set(HELLO, at(82));
+    usage.set("claude-kept", at(10));
+    expect((await service.view(paseo as never)).pacedNext).toBeDefined();
+    expect((await service.view(paseo as never)).pacedNext?.claude).not.toBe("claude-kept");
+  });
+
   it("logs pace scores for a balanced new agent", async () => {
     const { service, paseo } = await setUp(
       {

@@ -4094,7 +4094,9 @@ export class Service {
         early: this.early,
         pendingOf: (id) => this.pendingOn(id, now),
       });
-      if (decision?.bind?.source === "balance" || decision?.skipped?.why === "nearly_full") next[family] = decision.account.id;
+      if (!decision) continue;
+      const kept = state.projects.some((rule) => rule.accountId === decision.account.id);
+      if (decision.bind?.source === "balance" || (decision.skipped?.why === "nearly_full" && !kept)) next[family] = decision.account.id;
     }
     return next;
   }
