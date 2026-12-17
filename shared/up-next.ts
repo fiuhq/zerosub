@@ -2,9 +2,10 @@ import { capsAccount } from "./format";
 import { onCodexApiKey, type AccountView, type Usage, type UsageWindow } from "./model";
 
 /**
- * Up next: the order agents are given accounts in. Quota a window doesn't use before it resets is
- * lost, so an account whose spare long-window quota runs out soonest goes first. An account at a
- * switch line goes last, and one with no reading sits between the two.
+ * Up next: the order agents are given accounts in, after the user's own order (see `upNextOrder`).
+ * Quota a window doesn't use before it resets is lost, so an account whose spare long-window quota
+ * runs out soonest goes first. An account at a switch line goes last, and one with no reading sits
+ * between the two.
  */
 export interface UpNextLines {
   short: number;
@@ -108,6 +109,8 @@ export function upNextOrder(
   if (balanceNewAgents && paced) open.sort((a, b) => Number(b.account.id === paced) - Number(a.account.id === paced));
   const shared = open.filter(({ account }) => !kept(account));
   const defaultDown = accounts.some((account) => account.isDefault && !usable(account));
+  // Switch early sends agents past an account at its line, even one the user's order puts first. Not
+  // when the server named its pick, nor when routing is replacing a default that can't take agents.
   const skipsLine = autoSwitch && lines && !(balanceNewAgents ? paced : defaultDown);
   const top = (shared.find(({ rank }) => !(skipsLine && rank.tier === 2)) ?? shared[0])?.account;
   const home = ranked.find(({ account, rank }) => account.isDefault && usable(account) && !kept(account) && !(lines && rank.tier === 2))?.account;
