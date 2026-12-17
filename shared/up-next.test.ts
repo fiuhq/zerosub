@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AccountView, Usage, UsageWindow } from "./model";
-import { compareUpNext, upNextOrder, upNextRank } from "./up-next";
+import { compareUpNext, UP_NEXT_LINES, upNextOrder, upNextRank } from "./up-next";
 
 const NOW = Date.parse("2026-10-29T12:00:00Z");
 const inHours = (hours: number) => new Date(NOW + hours * 3_600_000).toISOString();
@@ -142,6 +142,19 @@ describe("upNextOrder", () => {
     expect(roles(upNextOrder([full, max], NOW, undefined, SPREAD))).toEqual([
       ["claude-max", "here"],
       ["claude-full", null],
+    ]);
+  });
+
+  it("sends new agents past a numbered account at its switch line, as routing does", () => {
+    const first = view("claude-first", 10, 94, { priority: 1, usage: usage(fiveHour(82, 2), weekly(10, 94)) });
+    const room = view("claude-room", 10, 94, { usage: usage(fiveHour(10, 2), weekly(10, 94)) });
+    expect(roles(upNextOrder([first, room], NOW, UP_NEXT_LINES, SPREAD))).toEqual([
+      ["claude-first", null],
+      ["claude-room", "here"],
+    ]);
+    expect(roles(upNextOrder([first, room], NOW, undefined, SPREAD))).toEqual([
+      ["claude-first", "here"],
+      ["claude-room", null],
     ]);
   });
 
