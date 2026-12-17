@@ -74,9 +74,13 @@ export const routable = (account: AccountView) => usable(account) && account.aut
  */
 export type UpNextRole = "here" | "start" | "switch" | "project" | null;
 
+/** `AccountView.priority` of an account without one: after every numbered account. */
+const UNNUMBERED = 10;
+
 /**
  * The family's accounts in the order agents are given them (server/routing.ts `mostAvailable`):
- * Up next first, then the default, then the CLI login. Accounts kept for a project come after the
+ * the user's order (`AccountView.priority`) first, then Up next, the default and the CLI login, with
+ * an account whose window is full after all of them. Accounts kept for a project come after the
  * shared ones, since agents of other projects never go there; accounts nothing is routed to come last.
  * `paced` is the server's own pick for spread new agents (`StateView.pacedNext`), which also counts
  * pending agents and the 5-hour gate; it goes on top while new agents are spread.
@@ -88,11 +92,15 @@ export function upNextOrder(
   { balanceNewAgents, autoSwitch, paced }: { balanceNewAgents: boolean; autoSwitch: boolean; paced?: string },
 ): { account: AccountView; rank: UpNextRank; role: UpNextRole }[] {
   const kept = (account: AccountView) => account.projects.length > 0;
+  const full = (account: AccountView) =>
+    (account.usage?.windows ?? []).some((window) => capsAccount(window) && window.usedPercent >= 100 && !(window.resetsAt && Date.parse(window.resetsAt) <= now));
   const ranked = accounts.map((account) => ({ account, rank: upNextRank(account.usage, now, lines) }));
   const open = ranked
     .filter(({ account }) => routable(account))
     .sort(
       (a, b) =>
+        Number(full(a.account)) - Number(full(b.account)) ||
+        (a.account.priority ?? UNNUMBERED) - (b.account.priority ?? UNNUMBERED) ||
         compareUpNext(a.rank, b.rank) ||
         Number(b.account.isDefault) - Number(a.account.isDefault) ||
         Number(b.account.kind === "main") - Number(a.account.kind === "main"),

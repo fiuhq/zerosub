@@ -123,6 +123,19 @@ describe("upNextOrder", () => {
     ]);
   });
 
+  it("follows the user's order before spare quota, with a full account after every open one", () => {
+    const first = { ...team, priority: 1 };
+    expect(roles(upNextOrder([max, first], NOW, undefined, SPREAD))).toEqual([
+      ["claude-team", "here"],
+      ["claude-max", null],
+    ]);
+    const full = view("claude-full", 100, 10, { priority: 1 });
+    expect(roles(upNextOrder([full, max], NOW, undefined, SPREAD))).toEqual([
+      ["claude-max", "here"],
+      ["claude-full", null],
+    ]);
+  });
+
   it("lists an account kept for a project after the shared ones and never on top", () => {
     const kept = view("claude-kept", 0, 2, { projects: [{ projectId: "p1", name: "Gaz" }] });
     const out = view("claude-out", 0, 1, { status: "limited" });

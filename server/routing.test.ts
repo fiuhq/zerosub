@@ -3,7 +3,7 @@ import type { Usage } from "../shared/model";
 import { applyEnv } from "./adapter";
 import { parseRateLimits } from "./codex";
 import { canStandIn, chooseAccount, fiveHourGated, isLastResort, isLimitedFor, isPaidStandIn, mostAvailable, paceScore, paceView, scopeCoversModel, withBankedReset } from "./routing";
-import { emptyState, type StoredAccount, type StoredState } from "./state";
+import { defaultAccount, emptyState, type StoredAccount, type StoredState } from "./state";
 
 const NOW = Date.parse("2026-09-23T12:00:00Z");
 
@@ -44,6 +44,42 @@ function usage(percent: number): Usage {
     credits: null,
   };
 }
+
+describe("Antigravity with a missing or signed-out CLI login", () => {
+  const gateway = account({ id: "antigravity-gateway", family: "antigravity", auth: "api" });
+  const cli = account({ id: "antigravity-main", family: "antigravity", kind: "main", home: null, signedIn: false });
+  const input = {
+    agentId: "old", family: "antigravity" as const, now: NOW, autoSwitch: true,
+    balanceNewAgents: false, portable: false, usageOf: () => null,
+  };
+
+  it("uses the gateway for new agents and leaves an unrouted CLI conversation on its original launch environment", () => {
+    const state = stateWith([gateway]);
+    expect(chooseAccount(state, { ...input, reason: "create" })?.account.id).toBe(gateway.id);
+    expect(chooseAccount(state, { ...input, reason: "resume" })).toBeNull();
+    expect(chooseAccount(state, { ...input, reason: "import" })).toBeNull();
+  });
+
+  it("keeps older sessions on their recorded accounts and never moves a new agent onto the gateway by itself", () => {
+    const state = stateWith([cli, gateway], {
+      defaults: { ...emptyState().defaults, antigravity: cli.id },
+      sessions: { old: { accountId: gateway.id, family: "antigravity", openedAt: new Date(NOW).toISOString() } },
+    });
+    expect(chooseAccount(state, { ...input, reason: "create" })?.account.id).toBe(cli.id);
+    expect(chooseAccount(state, { ...input, reason: "resume" })?.account.id).toBe(gateway.id);
+    expect(chooseAccount(state, { ...input, agentId: "other", reason: "resume" })?.account.id).toBe(cli.id);
+  });
+
+  it("opens new agents on a Google account rather than a gateway added before it when the CLI login can't take them", () => {
+    const google = account({ id: "antigravity-google", family: "antigravity" });
+    // The CLI login missing, signed out, then disabled; no default chosen.
+    for (const accounts of [[gateway, google], [cli, gateway, google], [{ ...cli, signedIn: true, disabled: true }, gateway, google]]) {
+      const state = stateWith(accounts);
+      expect(defaultAccount(state, "antigravity")?.id).toBe(google.id);
+      expect(chooseAccount(state, { ...input, reason: "create" })?.account.id).toBe(google.id);
+    }
+  });
+});
 
 /** A ChatGPT plan's 5-hour and weekly windows, `[usedPercent, resetsAt]` each, parsed from what Codex sends. */
 function codexWindows(short: [number, string], weekly: [number, string] | null) {
@@ -238,6 +274,31 @@ describe("chooseAccount", () => {
     expect(decision?.bind?.selectionReason).toBe("headroom");
   });
 
+  it("follows the user's order before a near weekly reset, which only chooses between accounts with the same number", () => {
+    const team = account({ id: "codex-team", family: "codex", priority: 1 });
+    const personal = account({ id: "codex-personal", family: "codex", priority: 2 });
+    const reading = (weekly: number, reset: string): Usage => ({
+      ...usage(30), windows: codexWindows([30, "2026-09-23T16:00:00Z"], [weekly, reset]),
+    });
+    // Personal's week resets in 22 hours, Team's in 4 days.
+    const readings: Record<string, Usage> = {
+      [team.id]: reading(10, "2026-09-27T12:00:00Z"),
+      [personal.id]: reading(60, "2026-09-24T10:00:00Z"),
+    };
+    const create = {
+      ...base, family: "codex" as const, portable: false, balanceNewAgents: true, reason: "create" as const,
+      usageOf: (id: string) => readings[id],
+    };
+    const defaults = { claude: null, codex: team.id, pi: null };
+    expect(chooseAccount(stateWith([team, personal], { defaults }), create)?.bind).toMatchObject({ accountId: team.id, selectionReason: "headroom" });
+    expect(chooseAccount(stateWith([team, { ...personal, priority: 1 }], { defaults }), create)?.bind).toMatchObject({ accountId: personal.id, selectionReason: "weekly_reset" });
+    // A later number's sooner reset doesn't keep one in the first number from choosing.
+    const soon = account({ id: "codex-soon", family: "codex", priority: 1 });
+    readings[soon.id] = reading(60, "2026-09-24T08:00:00Z");
+    readings[personal.id] = reading(60, "2026-09-23T22:00:00Z");
+    expect(chooseAccount(stateWith([team, soon, personal], { defaults }), create)?.bind).toMatchObject({ accountId: soon.id, selectionReason: "weekly_reset" });
+  });
+
   it("tells the ChatGPT windows apart by their length, so renaming a label doesn't turn this off", () => {
     const soon = account({ id: "codex-soon", family: "codex" });
     const later = account({ id: "codex-later", family: "codex" });
@@ -358,6 +419,49 @@ describe("mostAvailable", () => {
             ],
           }
         : usage(60);
+    expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe("claude-work");
+  });
+
+  it("follows the user's order before the room left, and keeps the last account for when the others are out", () => {
+    const personal = account({ id: "claude-main", kind: "main", home: null, priority: 3 });
+    const team1 = account({ id: "claude-team1", priority: 1 });
+    const team2 = account({ id: "claude-team2", priority: 2 });
+    const state = stateWith([personal, team1, team2], { defaults: { claude: "claude-team1", codex: null, pi: null } });
+    const room: Record<string, number> = { "claude-main": 0, "claude-team1": 70, "claude-team2": 85 };
+    const usageOf = (id: string) => usage(room[id]!);
+    expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe("claude-team1");
+    // Team 1 at its limit: Team 2 next, though it is past the 5-hour gate and Personal is unused.
+    expect(mostAvailable(state, "claude", usageOf, NOW, new Set(["claude-team1"]))?.id).toBe("claude-team2");
+    expect(mostAvailable(state, "claude", usageOf, NOW, new Set(["claude-team1", "claude-team2"]))?.id).toBe("claude-main");
+  });
+
+  it("puts accounts without a number after the numbered ones", () => {
+    const main = account({ id: "claude-main", kind: "main", home: null });
+    const work = account({ id: "claude-work", priority: 2 });
+    const state = stateWith([main, work], { defaults: { claude: "claude-main", codex: null, pi: null } });
+    expect(mostAvailable(state, "claude", (id) => usage(id === "claude-work" ? 60 : 0), NOW)?.id).toBe("claude-work");
+  });
+
+  it("still skips a numbered account whose window is full", () => {
+    const main = account({ id: "claude-main", kind: "main", home: null, priority: 2 });
+    const work = account({ id: "claude-work", priority: 1 });
+    const state = stateWith([main, work]);
+    expect(mostAvailable(state, "claude", (id) => usage(id === "claude-work" ? 100 : 50), NOW)?.id).toBe("claude-main");
+  });
+
+  it("ranks accounts that are all full by their room alone, not the 5-hour gate, when none has a number", () => {
+    const main = account({ id: "claude-main", kind: "main", home: null });
+    const work = account({ id: "claude-work" });
+    const state = stateWith([main, work], { defaults: { claude: "claude-work", codex: null, pi: null } });
+    const reading = (fiveHour: number, week: number): Usage => ({
+      ...usage(fiveHour),
+      windows: [
+        { id: "five_hour", label: "5-hour", usedPercent: fiveHour, resetsAt: null },
+        { id: "seven_day", label: "Weekly", usedPercent: week, resetsAt: null },
+      ],
+    });
+    // The default is past the 5-hour gate with its week nearly unused; the CLI login's week is full.
+    const usageOf = (id: string) => (id === "claude-work" ? reading(100, 10) : reading(30, 100));
     expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe("claude-work");
   });
 

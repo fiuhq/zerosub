@@ -286,9 +286,16 @@ function withPending(usage: Usage | null | undefined, pending: number): Usage | 
  * `WEEK_NEARLY_USED_PERCENT` of its week goes behind those; Up next orders each group, and a full
  * window that caps an account still ranks it last, gate or not.
  *
+ * The user's order (`StoredAccount.priority`) comes before the gate and the room left: of the accounts
+ * without a full window, the lowest number wins, and unnumbered ones follow. With no numbers set the
+ * order is the one above.
+ *
  * With `paidFallback` (the `paidApiFallback` preference), a usable paid API account (`isPaidStandIn`)
  * is chosen once no subscription account can stand in; without it, never.
  */
+/** `StoredAccount.priority` of an account without one: after every numbered account. */
+const UNRANKED = 10;
+
 export function mostAvailable(
   state: StoredState,
   family: Family,
@@ -325,6 +332,8 @@ export function mostAvailable(
   // goes after them: a 5-hour hold recovers within hours, a spent week locks the account out for days.
   const heldOrder = (a: StoredAccount, b: StoredAccount) =>
     tier.get(a.id) === 1 && tier.get(b.id) === 1 ? paces.get(a.id)!.fiveHour - paces.get(b.id)!.fiveHour : 0;
+  // The user's order goes before all of that, but a full window still ranks last.
+  const full = (account: StoredAccount) => (tier.get(account.id) === 3 ? 1 : 0);
   const rank = (account: StoredAccount) => [
     pendingOf(account),
     account.id === preferred ? 0 : 1,
@@ -332,7 +341,8 @@ export function mostAvailable(
     Date.parse(account.createdAt) || 0,
   ];
   candidates.sort((a, b) => {
-    const order = tier.get(a.id)! - tier.get(b.id)! || heldOrder(a, b) || compareUpNext(ranks.get(a.id)!, ranks.get(b.id)!);
+    const order = full(a) - full(b) || (a.priority ?? UNRANKED) - (b.priority ?? UNRANKED) ||
+      tier.get(a.id)! - tier.get(b.id)! || heldOrder(a, b) || compareUpNext(ranks.get(a.id)!, ranks.get(b.id)!);
     if (order !== 0) return order;
     const left = rank(a);
     const right = rank(b);
@@ -433,7 +443,7 @@ export function reservedElsewhere(state: StoredState, projectId: string | null |
  * a paid stand-in: its first turn hits the limit and spends the reset, as it would with paid fallback
  * off. Signed-out, disabled and budget-limited accounts never count, nor does any API account or
  * login on an API key. Accounts in `exclude` (set aside for other projects) never count.
- * Preferred: the default, then the CLI login, then the most resets left.
+ * Preferred: the user's order (`priority`), the default, then the CLI login, then the most resets left.
  */
 export function withBankedReset(
   state: StoredState,
@@ -453,13 +463,16 @@ export function withBankedReset(
       return !quotaCeilingHit(account, usage, now, null) && !!resets && resets.available > 0 && resets.usableNow;
     })
     .sort((a, b) =>
+      (a.priority ?? UNRANKED) - (b.priority ?? UNRANKED) ||
       (a.id === preferred ? 0 : 1) - (b.id === preferred ? 0 : 1) ||
       (a.kind === "main" ? 0 : 1) - (b.kind === "main" ? 0 : 1) ||
       left(b) - left(a))[0];
 }
 
-
-/** Prefer a weekly reset within a day only when every usable account has fresh, complete usage. Accounts in `exclude` are never picked. */
+/**
+ * Prefer a weekly reset within a day only when every usable account has fresh, complete usage. Of
+ * those, the user's order (`priority`) first, then the soonest reset. Accounts in `exclude` are never picked.
+ */
 function soonestWeeklyReset(state: StoredState, family: Family, usageOf: RouteInput["usageOf"], now: number, exclude: ReadonlySet<string> = new Set()): StoredAccount | undefined {
   // An API account, or a login on an API key, has no plan windows, and is never preferred for a reset coming up.
   const candidates = accountsOf(state, family).filter((account) => isUsable(account, now, null, usageOf(account.id)) && account.auth !== "api" && !onCodexApiKey(account) && !exclude.has(account.id));
@@ -478,7 +491,8 @@ function soonestWeeklyReset(state: StoredState, family: Family, usageOf: RouteIn
     const weekly = usage!.windows.find((window) => window.minutes === WEEK_MINUTES)!;
     return usage!.windows.every((window) => window.usedPercent <= NEAR_RESET_MAX_USED_PERCENT) &&
       Date.parse(weekly.resetsAt!) - now <= NEAR_RESET_MS;
-  }).sort((a, b) => Date.parse(a.usage!.windows.find((window) => window.minutes === WEEK_MINUTES)!.resetsAt!) -
+  }).sort((a, b) => (a.account.priority ?? UNRANKED) - (b.account.priority ?? UNRANKED) ||
+    Date.parse(a.usage!.windows.find((window) => window.minutes === WEEK_MINUTES)!.resetsAt!) -
     Date.parse(b.usage!.windows.find((window) => window.minutes === WEEK_MINUTES)!.resetsAt!))[0]?.account;
 }
 
@@ -624,11 +638,18 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
     account = dedicated;
     if (!input.portable && bound?.id !== dedicated.id) bind = { accountId: dedicated.id, source: "thread", at };
   }
-  if (!account && fresh && input.balanceNewAgents && accounts.length > 1) {
+  const preferred = defaultAccount(state, input.family);
+  // A gateway-only model may be absent on Google's login. Respect an explicitly chosen
+  // Antigravity gateway default before balancing across the subscription accounts.
+  const gatewayDefault = input.family === "antigravity" && preferred?.auth === "api" && state.defaults.antigravity === preferred.id;
+  if (!account && fresh && input.balanceNewAgents && accounts.length > 1 && !gatewayDefault) {
     // An agent of no known project spreads over the shared accounts only, as Up next shows.
     const kept = input.projectId ? reserved : new Set(state.projects.map((rule) => rule.accountId));
-    const nearReset = input.family === "codex" ? soonestWeeklyReset(state, input.family, input.usageOf, input.now, kept) : undefined;
-    account = nearReset ?? mostAvailable(state, input.family, input.usageOf, input.now, kept, input.early, input.paidFallback, pacing, input.model);
+    const ranked = mostAvailable(state, input.family, input.usageOf, input.now, kept, input.early, input.paidFallback, pacing, input.model);
+    const near = input.family === "codex" ? soonestWeeklyReset(state, input.family, input.usageOf, input.now, kept) : undefined;
+    // The order comes first: a reset coming up only chooses between accounts with the same number.
+    const nearReset = near && (near.priority ?? UNRANKED) <= (ranked?.priority ?? UNRANKED) ? near : undefined;
+    account = nearReset ?? ranked;
     // A banked reset is free, so it goes before a paid stand-in, as it does when a turn hits a limit.
     if (account && standIn(account) && input.autoRedeem) {
       account = withBankedReset(state, input.family, input.usageOf, input.now, kept) ?? account;
@@ -643,12 +664,20 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
     // An existing Codex thread ZeroSub never routed (imported from the user's own CLI, or started
     // while ZeroSub was off) ran on the CLI login, so it belongs to that login: on any other account
     // its encrypted reasoning can't be read. Only a brand-new agent follows the default.
-    const unrouted = !input.portable && !fresh && !state.sessions[input.agentId] ? mainAccount(state, input.family) : undefined;
-    account = unrouted ?? defaultAccount(state, input.family);
+    const session = state.sessions[input.agentId];
+    let settled = !input.portable && !fresh && !session ? mainAccount(state, input.family) : undefined;
+    if (input.family === "antigravity" && !input.portable && !fresh) {
+      // A CLI conversation may predate ZeroSub and its account row. Leave the
+      // original launch environment in place instead of opening it on a gateway.
+      const previous = session ? findAccount(state, session.accountId) : settled;
+      if (previous?.family !== input.family) return null;
+      settled = previous;
+    }
+    account = settled ?? preferred;
     // A default set aside for another project yields to a shared account, when there is one.
     // It keeps an agent on the shared account it already runs on, so shifting usage doesn't move it.
-    if (account && !unrouted && reserved.has(account.id)) {
-      const running = findAccount(state, state.sessions[input.agentId]?.accountId);
+    if (account && !settled && reserved.has(account.id)) {
+      const running = findAccount(state, session?.accountId);
       const stays = running && running.family === input.family && isUsable(running, input.now, input.model, input.usageOf(running.id)) && !reserved.has(running.id);
       account = (stays ? running : mostAvailable(state, input.family, input.usageOf, input.now, reserved, input.early)) ?? account;
     }

@@ -60,7 +60,11 @@ export function UpNext({ theme, accounts, paced }: { theme: Theme; accounts: Acc
           <Text style={text.strong} accessibilityRole="header">
             Up next
           </Text>
-          <Text style={text.small}>Spare quota that resets soonest goes first; the default breaks ties</Text>
+          <Text style={text.small}>
+            {accounts.some((account) => account.priority)
+              ? "Your order goes first, then spare quota that resets soonest"
+              : "Spare quota that resets soonest goes first; the default breaks ties"}
+          </Text>
         </View>
         {order.map(({ account, rank, role }, index) => {
           const tag = badge(account, rank, role);
