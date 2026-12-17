@@ -4077,6 +4077,7 @@ export class Service {
   private pacedNextAccounts(state: StoredState, now: number): Record<string, string> | undefined {
     if (!this.prefs.balanceNewAgents) return undefined;
     const next: Record<string, string> = {};
+    const kept = state.projects.map((rule) => rule.accountId);
     for (const family of FAMILIES) {
       if (accountsOf(state, family).length < 2) continue;
       const decision = chooseAccount(state, {
@@ -4095,8 +4096,10 @@ export class Service {
         pendingOf: (id) => this.pendingOn(id, now),
       });
       if (!decision) continue;
-      const kept = state.projects.some((rule) => rule.accountId === decision.account.id);
-      if (decision.bind?.source === "balance" || (decision.skipped?.why === "nearly_full" && !kept)) next[family] = decision.account.id;
+      const left = decision.skipped?.why === "nearly_full" ? decision.skipped.account.id : undefined;
+      if (left && this.early && kept.includes(decision.account.id)) {
+        next[family] = roomyAccount(state, family, (id) => this.usage.get(id), this.early, now, new Set([...kept, left]))?.id ?? left;
+      } else if (left || decision.bind?.source === "balance") next[family] = decision.account.id;
     }
     return next;
   }

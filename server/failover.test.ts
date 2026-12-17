@@ -5641,10 +5641,14 @@ describe("pending placements", () => {
     expect((await service.view(paseo as never)).pacedNext?.claude).toBe(HELLO);
   });
 
-  it("view never names an account kept for a project when the shared ones are nearly full", async () => {
+  // A new agent of another project finds no shared account with room, so it stays on the one spreading picked.
+  it.each([
+    { shared: "both at their line", work: 85, personal: 82, priority: undefined, stays: HELLO },
+    { shared: "a numbered one at its line, the other without room to spare", work: 82, personal: 75, priority: 1, stays: MAIN },
+  ])("view names the shared account new agents stay on, not a project's with room ($shared)", async ({ work, personal, priority, stays }) => {
     const { service, paseo } = await setUp(
       {
-        accounts: [account(MAIN, "work", "main"), account(HELLO, "personal", "managed"), account("claude-kept", "kept", "managed")] as never,
+        accounts: [{ ...account(MAIN, "work", "main"), priority }, account(HELLO, "personal", "managed"), account("claude-kept", "kept", "managed")] as never,
         defaults: { claude: MAIN, codex: null, pi: null },
         projects: [{ projectId: "p1", accountId: "claude-kept", name: null }],
       },
@@ -5659,11 +5663,10 @@ describe("pending placements", () => {
       error: null, cached: false, resets: null, credits: null,
     });
     const usage = (service as unknown as { usage: Map<string, unknown> }).usage;
-    usage.set(MAIN, at(85));
-    usage.set(HELLO, at(82));
+    usage.set(MAIN, at(work));
+    usage.set(HELLO, at(personal));
     usage.set("claude-kept", at(10));
-    expect((await service.view(paseo as never)).pacedNext).toBeDefined();
-    expect((await service.view(paseo as never)).pacedNext?.claude).not.toBe("claude-kept");
+    expect((await service.view(paseo as never)).pacedNext?.claude).toBe(stays);
   });
 
   it("logs pace scores for a balanced new agent", async () => {
