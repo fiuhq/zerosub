@@ -158,6 +158,25 @@ describe("upNextOrder", () => {
     ]);
   });
 
+  it("names the server's pick at its switch line when no account has room to take new agents from it", () => {
+    const first = view("claude-first", 10, 94, { priority: 1, usage: usage(fiveHour(82, 2), weekly(10, 94)) });
+    const near = view("claude-near", 10, 94, { usage: usage(fiveHour(75, 2), weekly(10, 94)) });
+    expect(roles(upNextOrder([first, near], NOW, UP_NEXT_LINES, { ...SPREAD, paced: "claude-first" }))).toEqual([
+      ["claude-first", "here"],
+      ["claude-near", null],
+    ]);
+  });
+
+  it("starts new agents on the first number when the default is out, even at its switch line", () => {
+    const out = view("claude-out", 10, 94, { isDefault: true, status: "limited" });
+    const first = view("claude-first", 10, 94, { priority: 1, usage: usage(fiveHour(82, 2), weekly(10, 94)) });
+    const room = view("claude-room", 10, 94, { usage: usage(fiveHour(10, 2), weekly(10, 94)) });
+    expect(roles(upNextOrder([out, first, room], NOW, UP_NEXT_LINES, DEFAULT_FIRST)).slice(0, 2)).toEqual([
+      ["claude-first", "here"],
+      ["claude-room", null],
+    ]);
+  });
+
   it("lists an account kept for a project after the shared ones and never on top", () => {
     const kept = view("claude-kept", 0, 2, { projects: [{ projectId: "p1", name: "Gaz" }] });
     const out = view("claude-out", 0, 1, { status: "limited" });

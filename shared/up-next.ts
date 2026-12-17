@@ -107,7 +107,9 @@ export function upNextOrder(
     );
   if (balanceNewAgents && paced) open.sort((a, b) => Number(b.account.id === paced) - Number(a.account.id === paced));
   const shared = open.filter(({ account }) => !kept(account));
-  const top = (shared.find(({ rank }) => !(autoSwitch && lines && rank.tier === 2)) ?? shared[0])?.account;
+  const defaultDown = accounts.some((account) => account.isDefault && !usable(account));
+  const skipsLine = autoSwitch && lines && !(balanceNewAgents ? paced : defaultDown);
+  const top = (shared.find(({ rank }) => !(skipsLine && rank.tier === 2)) ?? shared[0])?.account;
   const home = ranked.find(({ account, rank }) => account.isDefault && usable(account) && !kept(account) && !(lines && rank.tier === 2))?.account;
   const stuck = !autoSwitch && accounts.some((account) => account.isDefault && account.status === "limited");
   const gatewayDefault = home?.family === "antigravity" && home.auth === "api";

@@ -5619,6 +5619,28 @@ describe("pending placements", () => {
     expect((await service.view(paseo as never)).pacedNext?.claude).toBe(placed === MAIN ? HELLO : MAIN);
   });
 
+  it("view names the account a new agent moves to off a numbered account at its switch line", async () => {
+    const { service, paseo } = await setUp(
+      {
+        accounts: [{ ...account(MAIN, "work", "main"), priority: 1 }, account(HELLO, "personal", "managed")] as never,
+        defaults: { claude: MAIN, codex: null, pi: null },
+      },
+      () => {
+        throw new Error("unused");
+      },
+    );
+    service.setPreferences(preferences.schema.parse({ balanceNewAgents: true, autoSwitch: true }));
+    const at = (usedPercent: number) => ({
+      fetchedAt: new Date().toISOString(),
+      windows: [{ id: "five_hour", label: "5-hour", usedPercent, resetsAt: new Date(Date.now() + 2 * 60 * 60_000).toISOString(), minutes: 300 }],
+      error: null, cached: false, resets: null, credits: null,
+    });
+    const usage = (service as unknown as { usage: Map<string, unknown> }).usage;
+    usage.set(MAIN, at(82));
+    usage.set(HELLO, at(10));
+    expect((await service.view(paseo as never)).pacedNext?.claude).toBe(HELLO);
+  });
+
   it("logs pace scores for a balanced new agent", async () => {
     const { service, paseo } = await setUp(
       {
