@@ -521,7 +521,8 @@ describe.skipIf(notLinux)("an agent of a provider with a config folder of its ow
     };
     const claude = fakeClaude(signsInAs);
     const service = new Service({ claude, codex: { ...absentPi(), family: "codex" }, pi: absentPi() }, store, new FamilyResolver(), new Reopener());
-    service.setPreferences(preferences.schema.parse({ routeClaudeConfigDirs: on }));
+    // New agents follow the default here, as upstream's own default has it; the fork spreads them by default.
+    service.setPreferences(preferences.schema.parse({ routeClaudeConfigDirs: on, balanceNewAgents: false }));
     const paseo = {
       ...paseoWith(providers),
       agents: {
