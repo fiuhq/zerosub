@@ -3894,6 +3894,29 @@ describe("changing the default account", () => {
       const { reopened } = await setUpBusy("fix-build", ago(120), { personal: 75 });
       expect(reopened).toEqual([]);
     });
+
+    describe("with accounts in the user's order", () => {
+      const TEAM1 = "claude-team1";
+      const TEAM2 = "claude-team2";
+
+      // At 50% Team 1 is under the gate, and would pass it with the agent.
+      it.each([
+        [85, TEAM2],
+        [50, TEAM2],
+        [30, TEAM1],
+      ])("moves an agent to the first number that can take it (Team 1 at %i%%)", async (percent, to) => {
+        const { store, reopened } = await setUpBusy("fix-build", ago(120), {
+          accounts: [
+            { ...account(MAIN, "work", "main"), priority: 3 },
+            { ...account(TEAM1, "team1", "managed"), priority: 1 },
+            { ...account(TEAM2, "team2", "managed"), priority: 2 },
+          ] as unknown as StoredAccount[],
+          usedBy: { [TEAM1]: percent, [TEAM2]: 10 },
+        });
+        expect(reopened).toEqual(["fix-build"]);
+        expect((await store.read()).bindings["fix-build"]).toMatchObject({ accountId: to, source: "auto" });
+      });
+    });
   });
 
   it("moves an agent whose last turn failed off an account it can't work on", async () => {
@@ -5528,6 +5551,11 @@ describe("the account button's reason row", () => {
     });
     expect(await route()).toMatchObject({ accountId: HELLO, selectionReason: "weekly_reset" });
 
+    await store.update((draft) => {
+      draft.bindings[AGENT]!.selectionReason = "weekly_room";
+    });
+    expect(await route()).toMatchObject({ accountId: HELLO, selectionReason: "weekly_room" });
+
     // Moved off it for now, so the account the menu shows wasn't picked for its reset.
     await store.update((draft) => {
       draft.accounts.find((entry) => entry.id === HELLO)!.limitedUntil = inFuture();
@@ -5596,6 +5624,56 @@ describe("pending placements", () => {
     expect((await service.view(paseo as never)).pacedNext?.claude).toBe(placed === MAIN ? HELLO : MAIN);
   });
 
+  it("view names the account a new agent moves to off a numbered account at its switch line", async () => {
+    const { service, paseo } = await setUp(
+      {
+        accounts: [{ ...account(MAIN, "work", "main"), priority: 1 }, account(HELLO, "personal", "managed")] as never,
+        defaults: { claude: MAIN, codex: null, pi: null },
+      },
+      () => {
+        throw new Error("unused");
+      },
+    );
+    service.setPreferences(preferences.schema.parse({ balanceNewAgents: true, autoSwitch: true }));
+    const at = (usedPercent: number) => ({
+      fetchedAt: new Date().toISOString(),
+      windows: [{ id: "five_hour", label: "5-hour", usedPercent, resetsAt: new Date(Date.now() + 2 * 60 * 60_000).toISOString(), minutes: 300 }],
+      error: null, cached: false, resets: null, credits: null,
+    });
+    const usage = (service as unknown as { usage: Map<string, unknown> }).usage;
+    usage.set(MAIN, at(82));
+    usage.set(HELLO, at(10));
+    expect((await service.view(paseo as never)).pacedNext?.claude).toBe(HELLO);
+  });
+
+  // A new agent of another project finds no shared account with room, so it stays on the one spreading picked.
+  it.each([
+    { shared: "both at their line", work: 85, personal: 82, priority: undefined, stays: HELLO },
+    { shared: "a numbered one at its line, the other without room to spare", work: 82, personal: 75, priority: 1, stays: MAIN },
+  ])("view names the shared account new agents stay on, not a project's with room ($shared)", async ({ work, personal, priority, stays }) => {
+    const { service, paseo } = await setUp(
+      {
+        accounts: [{ ...account(MAIN, "work", "main"), priority }, account(HELLO, "personal", "managed"), account("claude-kept", "kept", "managed")] as never,
+        defaults: { claude: MAIN, codex: null, pi: null },
+        projects: [{ projectId: "p1", accountId: "claude-kept", name: null }],
+      },
+      () => {
+        throw new Error("unused");
+      },
+    );
+    service.setPreferences(preferences.schema.parse({ balanceNewAgents: true, autoSwitch: true }));
+    const at = (usedPercent: number) => ({
+      fetchedAt: new Date().toISOString(),
+      windows: [{ id: "five_hour", label: "5-hour", usedPercent, resetsAt: new Date(Date.now() + 2 * 60 * 60_000).toISOString(), minutes: 300 }],
+      error: null, cached: false, resets: null, credits: null,
+    });
+    const usage = (service as unknown as { usage: Map<string, unknown> }).usage;
+    usage.set(MAIN, at(work));
+    usage.set(HELLO, at(personal));
+    usage.set("claude-kept", at(10));
+    expect((await service.view(paseo as never)).pacedNext?.claude).toBe(stays);
+  });
+
   it("logs pace scores for a balanced new agent", async () => {
     const { service, paseo } = await setUp(
       {
@@ -5614,7 +5692,7 @@ describe("pending placements", () => {
         { paseo } as never,
       );
       expect(logged.mock.calls.map((call) => String(call[0]))).toContainEqual(
-        expect.stringMatching(/\[ZeroSub\] placed agent-new on .*5h .* wk .* score .* gated (yes|no) pending \d+ seen 5h/),
+        expect.stringMatching(/\[ZeroSub\] placed agent-new on .*5h .* wk .* score .* gated (yes|no) pending \d+ seen 5h \S+ week room /),
       );
     } finally {
       logged.mockRestore();
