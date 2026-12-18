@@ -440,6 +440,8 @@ describe("weekly room (new Claude agents while spreading)", () => {
   it("asks for 20% of the week left before an account counts", () => {
     // The fork's Up next has no 20% floor: south's 15% over 2 hours is the week most at risk, so it is the
     // usual pick, and the week-at-risk pick (where south can't count) doesn't override it.
+    expect(weeklyRoomScore(claude(40, 85, 2), 0, NOW)).toBe(0);
+    expect(weeklyRoomScore(claude(40, 80, 2), 0, NOW)).toBe(4);
     const decision = spread({ north: claude(10, 20, 60), south: claude(40, 85, 2), east: claude(30, 20, 100) });
     expect(decision?.account.id).toBe("south");
     expect(decision?.bind?.selectionReason).toBe("headroom");
@@ -459,6 +461,9 @@ describe("weekly room (new Claude agents while spreading)", () => {
 
   it("counts agents just placed against the week left", () => {
     const readings = { north: claude(10, 20, 60), south: claude(10, 78, 10), east: claude(30, 20, 100) };
+    expect(weeklyRoomScore(readings.south, 0, NOW)).toBeCloseTo(2.2);
+    expect(weeklyRoomScore(readings.south, 1, NOW)).toBe(2);
+    expect(weeklyRoomScore(readings.south, 2, NOW)).toBe(0);
     expect(spread(readings)?.account.id).toBe("south");
     // Two agents just placed on south take 2% of its week each, leaving it under 20%.
     // The fork's Up next counts them too (2% of the week each), and south's 18% over 10 hours is still
@@ -470,7 +475,22 @@ describe("weekly room (new Claude agents while spreading)", () => {
     // Unfloored, south's 25% over 10 minutes is 150% an hour. Floored, it's 5% an hour, under east's 7.5%.
     expect(weeklyRoomScore(claude(10, 75, 1 / 6), 0, NOW)).toBe(5);
     const decision = spread({ north: claude(10, 20, 60), south: claude(10, 75, 1 / 6), east: claude(10, 40, 8) });
-    expect(decision?.account.id).toBe("east");
+    expect(decision?.bind).toMatchObject({ accountId: "east", selectionReason: "weekly_room" });
+  });
+
+  it("never picks an account at its switch-early line on its week over one under it", () => {
+    // Switch early lowered to 70%. north's 5-hour window is at 75% and south's at 65%; both reset soon, so
+    // neither projects past the 80% gate. north's week has 5% an hour at risk, south's 0.8%. Up next puts
+    // an account at its line behind every account under it.
+    const atLine = claude(75, 50, 10);
+    atLine.windows[0]!.resetsAt = hours(0.25);
+    const under = claude(65, 20, 100);
+    under.windows[0]!.resetsAt = hours(0.5);
+    const decision = spread(
+      { north: atLine, south: under, east: claude(85, 20, 100) },
+      { early: { short: 70, long: 95 } },
+    );
+    expect(decision?.account.id).toBe("south");
   });
 
   it("uses a cached or old reading while its weekly reset is still ahead", () => {

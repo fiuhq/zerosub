@@ -369,7 +369,7 @@ export function mostAvailable(
   const rooms = new Map(weeklyRoom ? candidates.map((account) => [account.id, weeklyRoomScore(usageOf(account.id), pendingOf(account), now)]) : []);
   const byRoom = rooms.size > 0 && [...rooms.values()].every((room) => room !== null);
   const roomOrder = (a: StoredAccount, b: StoredAccount) =>
-    byRoom && tier.get(a.id) === 0 && tier.get(b.id) === 0 ? (rooms.get(b.id) ?? 0) - (rooms.get(a.id) ?? 0) : 0;
+    byRoom && tier.get(a.id) === 0 && tier.get(b.id) === 0 && ranks.get(a.id)!.tier === ranks.get(b.id)!.tier ? (rooms.get(b.id) ?? 0) - (rooms.get(a.id) ?? 0) : 0;
   // The user's order goes before all of that, but a full window still ranks last.
   const full = (account: StoredAccount) => (tier.get(account.id) === 3 ? 1 : 0);
   const rank = (account: StoredAccount) => [

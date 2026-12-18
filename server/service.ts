@@ -2364,10 +2364,11 @@ export class Service {
       const account = findAccount(state, accountId);
       if (!account || this.runningOn(state, agentId, family) !== accountId) return;
       if (state.bindings[agentId]?.source === "user" || !this.switchGuard.allows(agentId, now)) return;
+      const scoped = this.agentState(state, agentId);
       // Idle accounts are read rarely; read the candidates now so the pick rests on current numbers.
-      const others = accountsOf(state, family).filter((other) => other.id !== accountId && isUsable(other, now, null, this.usage.get(other.id)));
+      const others = accountsOf(scoped, family).filter((other) => other.id !== accountId && isUsable(other, now, null, this.usage.get(other.id)));
       await withTimeout(Promise.allSettled(others.map((other) => this.refreshUsage(other.id, true))), 12_000);
-      const next = roomyAccount(state, family, (id) => this.usage.get(id), lines, Date.now(), new Set([...this.reserved(state, agentId), accountId]));
+      const next = roomyAccount(scoped, family, (id) => this.usage.get(id), lines, Date.now(), new Set([...this.reserved(state, agentId), accountId]));
       if (!next) return;
       console.log(`[ZeroSub] ${account.label} is at ${used}% of its ${full.label} limit${heading}; moving ${agentId} to ${next.label} early`);
       await this.pin(agentId, next.id, state.bindings[agentId]);
