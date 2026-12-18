@@ -70,6 +70,12 @@ describe("Antigravity with a missing or signed-out CLI login", () => {
     expect(chooseAccount(state, { ...input, agentId: "other", reason: "resume" })?.account.id).toBe(cli.id);
   });
 
+  it("leaves an unrouted CLI conversation in a project with its own gateway on its original launch environment", () => {
+    const state = stateWith([gateway], { projects: [{ projectId: "p", accountId: gateway.id, name: null }] });
+    expect(chooseAccount(state, { ...input, projectId: "p", reason: "create" })?.account.id).toBe(gateway.id);
+    expect(chooseAccount(state, { ...input, projectId: "p", reason: "resume" })).toBeNull();
+  });
+
   it("opens new agents on a Google account rather than a gateway added before it when the CLI login can't take them", () => {
     const google = account({ id: "antigravity-google", family: "antigravity" });
     // The CLI login missing, signed out, then disabled; no default chosen.
@@ -749,6 +755,12 @@ describe("threads ZeroSub never routed (Codex)", () => {
       expect(decision?.account.id).toBe("codex-main");
       expect(decision?.bind).toMatchObject({ accountId: "codex-main", source: "thread" });
     }
+  });
+
+  it("belong to the CLI login in a project with its own account", () => {
+    const state = byDefault({ projects: [{ projectId: "p", accountId: work.id, name: null }] });
+    expect(chooseAccount(state, { ...codex, projectId: "p", reason: "resume", usageOf: () => null })?.account.id).toBe("codex-main");
+    expect(chooseAccount(state, { ...codex, projectId: "p", reason: "create", usageOf: () => null })?.account.id).toBe("codex-work");
   });
 
   it("still start new agents on the default", () => {

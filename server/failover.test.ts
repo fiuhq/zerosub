@@ -5624,6 +5624,56 @@ describe("pending placements", () => {
     expect((await service.view(paseo as never)).pacedNext?.claude).toBe(placed === MAIN ? HELLO : MAIN);
   });
 
+  it("view names the account a new agent moves to off a numbered account at its switch line", async () => {
+    const { service, paseo } = await setUp(
+      {
+        accounts: [{ ...account(MAIN, "work", "main"), priority: 1 }, account(HELLO, "personal", "managed")] as never,
+        defaults: { claude: MAIN, codex: null, pi: null },
+      },
+      () => {
+        throw new Error("unused");
+      },
+    );
+    service.setPreferences(preferences.schema.parse({ balanceNewAgents: true, autoSwitch: true }));
+    const at = (usedPercent: number) => ({
+      fetchedAt: new Date().toISOString(),
+      windows: [{ id: "five_hour", label: "5-hour", usedPercent, resetsAt: new Date(Date.now() + 2 * 60 * 60_000).toISOString(), minutes: 300 }],
+      error: null, cached: false, resets: null, credits: null,
+    });
+    const usage = (service as unknown as { usage: Map<string, unknown> }).usage;
+    usage.set(MAIN, at(82));
+    usage.set(HELLO, at(10));
+    expect((await service.view(paseo as never)).pacedNext?.claude).toBe(HELLO);
+  });
+
+  // A new agent of another project finds no shared account with room, so it stays on the one spreading picked.
+  it.each([
+    { shared: "both at their line", work: 85, personal: 82, priority: undefined, stays: HELLO },
+    { shared: "a numbered one at its line, the other without room to spare", work: 82, personal: 75, priority: 1, stays: MAIN },
+  ])("view names the shared account new agents stay on, not a project's with room ($shared)", async ({ work, personal, priority, stays }) => {
+    const { service, paseo } = await setUp(
+      {
+        accounts: [{ ...account(MAIN, "work", "main"), priority }, account(HELLO, "personal", "managed"), account("claude-kept", "kept", "managed")] as never,
+        defaults: { claude: MAIN, codex: null, pi: null },
+        projects: [{ projectId: "p1", accountId: "claude-kept", name: null }],
+      },
+      () => {
+        throw new Error("unused");
+      },
+    );
+    service.setPreferences(preferences.schema.parse({ balanceNewAgents: true, autoSwitch: true }));
+    const at = (usedPercent: number) => ({
+      fetchedAt: new Date().toISOString(),
+      windows: [{ id: "five_hour", label: "5-hour", usedPercent, resetsAt: new Date(Date.now() + 2 * 60 * 60_000).toISOString(), minutes: 300 }],
+      error: null, cached: false, resets: null, credits: null,
+    });
+    const usage = (service as unknown as { usage: Map<string, unknown> }).usage;
+    usage.set(MAIN, at(work));
+    usage.set(HELLO, at(personal));
+    usage.set("claude-kept", at(10));
+    expect((await service.view(paseo as never)).pacedNext?.claude).toBe(stays);
+  });
+
   it("logs pace scores for a balanced new agent", async () => {
     const { service, paseo } = await setUp(
       {

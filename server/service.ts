@@ -4340,10 +4340,15 @@ export class Service {
     });
   }
 
-  /** While spreading is on: per family, the account a new agent naming none would start on. */
+  /**
+   * While spreading is on: per family, the account a new agent naming none would start on. When the
+   * pick is nearly full, that's the account with room it moves on to, if any. Never one kept for a
+   * project: an agent of another project can't go there.
+   */
   private pacedNextAccounts(state: StoredState, now: number): Record<string, string> | undefined {
     if (!this.prefs.balanceNewAgents) return undefined;
     const next: Record<string, string> = {};
+    const kept = state.projects.map((rule) => rule.accountId);
     for (const family of FAMILIES) {
       if (accountsOf(state, family).length < 2) continue;
       const decision = chooseAccount(state, {
@@ -4361,7 +4366,11 @@ export class Service {
         early: this.early,
         pendingOf: (id) => this.pendingOn(id, now),
       });
-      if (decision?.bind?.source === "balance") next[family] = decision.account.id;
+      if (!decision) continue;
+      const left = decision.skipped?.why === "nearly_full" ? decision.skipped.account.id : undefined;
+      if (left && this.early && kept.includes(decision.account.id)) {
+        next[family] = roomyAccount(state, family, (id) => this.usage.get(id), this.early, now, new Set([...kept, left]))?.id ?? left;
+      } else if (left || decision.bind?.source === "balance") next[family] = decision.account.id;
     }
     return next;
   }
