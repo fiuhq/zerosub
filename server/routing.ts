@@ -364,8 +364,9 @@ export function mostAvailable(
   const heldOrder = (a: StoredAccount, b: StoredAccount) =>
     tier.get(a.id) === 1 && tier.get(b.id) === 1 ? paces.get(a.id)!.fiveHour - paces.get(b.id)!.fiveHour : 0;
   // With `weeklyRoom`, the accounts not held back rank by the week most at risk of resetting unused
-  // first, most room per hour first, and Up next breaks ties. Only when every candidate has a weekly
-  // reading: one without could be the one most at risk.
+  // first, most room per hour first, and Up next breaks ties. An account at a switch-early line never
+  // passes one under it this way. Only when every candidate has a weekly reading: one without could be
+  // the one most at risk.
   const rooms = new Map(weeklyRoom ? candidates.map((account) => [account.id, weeklyRoomScore(usageOf(account.id), pendingOf(account), now)]) : []);
   const byRoom = rooms.size > 0 && [...rooms.values()].every((room) => room !== null);
   const roomOrder = (a: StoredAccount, b: StoredAccount) =>
