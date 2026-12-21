@@ -8,6 +8,7 @@ import type {
   PluginLifecycleEvents,
   PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
+import { inOrder, orderSnapshot, type OrderEntry } from "../shared/account-order";
 import { codexFastExpiresAt } from "../shared/codex-fast-date";
 import {
   ACCOUNT_METADATA_KEY,
@@ -29,6 +30,7 @@ import {
   type BedrockSource,
   type BedrockSummary,
   ANTHROPIC_API,
+  OPENAI_API_IDENTITY,
   isAzureAccount,
   isBedrockAccount,
   onCodexApiKey,
@@ -98,7 +100,7 @@ import { CONTINUED_FROM_LABEL, PARENT_LABEL, buildTranscript, continueInNewAgent
 import { launcherDir, launcherNames, piLauncherDir, writeLaunchers, type LauncherAccount, type LauncherKind } from "./launchers";
 import { PI_ACCOUNT_FILE, codexSessionsShared, claudeMainHome, claudeMainSignedIn, claudeMainsOnDisk, forgetSyncs, hasClaudeMainHome, prepareClaudeHome, prepareClaudeMainHome, pruneClaudeMainHomes, crossesInheritedProxy, isAccountHome, moveHome, normalizeBaseUrl, plainHttp, readPiAccount, readPiAccountForAgents, removeHome, sentInTheClear, setShareMcpSignIns } from "./homes";
 import { Mutex } from "./json-file";
-import { detectAzureLimit, detectAzureSignOut, detectBedrockAutoModeRefusal, detectBedrockLimit, detectBedrockModelUnavailable, detectBedrockRefusal, turnRows } from "./limits";
+import { detectAzureLimit, detectAzureSignOut, detectBedrockAutoModeRefusal, detectBedrockLimit, detectBedrockModelUnavailable, detectBedrockRefusal, detectOpenAiKeyRefusal, turnRows } from "./limits";
 import { canSignInWithBrowser } from "./machine";
 import { readMainProxy } from "./main-proxy";
 import { equivalentMode, withinMode } from "./modes";
@@ -217,6 +219,13 @@ const PACING_MOVE_MAX_IDLE_MS = 24 * 60 * 60_000;
  * gives up on an RPC after 30 s. The work carries on, and timeline notes and the state say how it went.
  */
 const REPLY_WAIT_MS = 20_000;
+/**
+ * How long removing an account goes on archiving the conversations it was asked to before it stops
+ * starting more, so the answer still comes in time. Ones left keep the account, for another try.
+ */
+const ARCHIVE_WAIT_MS = 12_000;
+/** Conversations archived at once while removing an account. */
+const ARCHIVE_BATCH = 8;
 /** How long a usage refresh asked for by hand waits for readings; renewing a sign-in can take a minute. */
 const USAGE_REPLY_MS = 15_000;
 /**
@@ -292,12 +301,21 @@ interface AgentInfo {
   /** The agent this one carries on from, when ZeroSub started it as a continuation. */
   continuedFrom: string | null;
   workspaceId: string | null;
+  /** The agent that started this one, for a sub-agent (Paseo's `PARENT_AGENT_ID_LABEL`); Paseo archives it with that one. */
+  parentId: string | null;
+  /** It's waiting for the user to allow or deny something. */
+  asking: boolean;
   /** When the user last sent it a message (ms), or 0. */
   lastMessageAt: number;
   /** When Paseo last changed the agent (ms), or 0. */
   updatedAt: number;
   /** Shells and monitors it left running after its turn (Paseo 0.16+; 0 before). A reload cancels them. */
   backgroundWork: number;
+  /**
+   * What it still waits to hear back from: its background work and the agents it started or follows
+   * (Paseo's `waitingOn`; 0 before). Archiving it drops those subscriptions, so it's never woken.
+   */
+  waitingOn: number;
   /** Its permission mode now, as Paseo names it (Claude's `auto`, say), or null when Paseo gives none. */
   modeId: string | null;
   /** Its metadata holds its own ID (see `AGENT_METADATA_KEY`). Null when Paseo sends no metadata (before 0.16). */
@@ -343,6 +361,32 @@ const agentLine = (agent: Pick<AgentInfo, "id" | "title">): string => {
   const title = agent.title?.replace(/\s+/g, " ").trim();
   return `• ${title ? `“${title}”` : "Untitled agent"} (${agent.id})`;
 };
+/** Why a conversation that keeps an account is left alone rather than archived: archiving would stop what it's doing. */
+function atWork(agent: AgentInfo): string | null {
+  if (busy(agent)) return "it's working right now";
+  if (agent.asking) return "it's waiting for your permission";
+  if (hasBackgroundWork(agent)) return "it has background work still running";
+  if (agent.waitingOn > 0) return "it's waiting on agents it started or follows";
+  return null;
+}
+const SUBAGENTS_OPEN = "its sub-agents are still open, and Paseo would archive them with it";
+/**
+ * Why `account` can't be removed: `held`, the conversations that still keep it, each named, with why
+ * it was left alone (`leftAlone`) when it was asked to be archived. `archived`: how many were, just now.
+ */
+function heldRefusal(account: StoredAccount, held: readonly AgentInfo[], archived = 0, leftAlone: ReadonlyMap<string, string> = new Map()): string {
+  const one = held.length === 1;
+  const done = archived > 0 ? `Archived ${archived} conversation${archived === 1 ? "" : "s"}. ` : "";
+  // Each one named, so the user can tell which conversations to deal with first.
+  const listed = held.map((agent) => `${agentLine(agent)}${leftAlone.has(agent.id) ? `: ${leftAlone.get(agent.id)}` : ""}`).join("\n");
+  // Continuing one elsewhere leaves its old tab here, which still holds the account.
+  const elsewhere = HAND_OFF[account.family]
+    ? ` To keep working on ${one ? "it" : "one"}, pick another account from its account button first: it carries on in a new tab there, and its old tab still needs archiving.`
+    : "";
+  return `${done}${held.length} ${FAMILY_LABEL[account.family]} conversation${one ? "" : "s"} still ${one ? "runs" : "run"} on ${account.label} and can't move to another account:\n${listed}\nArchive ${
+    one ? "it" : "them"
+  } (the work stays in your files), then remove ${account.label}.${elsewhere}`;
+}
 const MOVED_REFUSAL = "The existing OpenCode continuation moved, is working or is waiting for permission. Check that chat before retrying.";
 const MODE_REFUSAL =
   "This agent's mode changed since the OpenCode continuation was set up. Nothing was sent; check both chats before retrying.";
@@ -2038,10 +2082,12 @@ export class Service {
     const accountId = recorded?.accountId ?? this.unrecordedOn(ranOn, agentId, event.agent.provider, family) ?? null;
     if (accountId) this.activeAt.set(accountId, endedAt);
     // An Azure OpenAI or AWS Bedrock account fails on the API's errors, not the subscription's
-    // notices, and only a failed turn's (see `detectAzureLimit` and `detectBedrockLimit`).
+    // notices, and only a failed turn's (see `detectAzureLimit` and `detectBedrockLimit`). So does
+    // an added OpenAI API-key account, refused only in OpenAI's own words (`detectOpenAiKeyRefusal`).
     const ranAccount = findAccount(ranOn, accountId);
     const azure = ranAccount !== undefined && isAzureAccount(ranAccount);
     const bedrock = ranAccount !== undefined && isBedrockAccount(ranAccount);
+    const openAiKey = ranAccount !== undefined && !azure && ranAccount.family === "codex" && ranAccount.auth === "api";
     if (azure && accountId) void this.countAzureTurn(context.paseo, agentId, accountId).catch((error: unknown) => log(`could not count the tokens of ${agentId}'s turn`, error));
     if (bedrock && accountId) {
       const startedAt = turnStarted ?? endedAt - 60 * 60_000;
@@ -2084,9 +2130,15 @@ export class Service {
         if (this.deferred.has(agentId)) await this.finishDeferred(context.paseo, agentId, family);
         return;
       }
-      const hit = azure ? detectAzureLimit(turn) : bedrock ? detectBedrockLimit(turn) : adapter.detectLimit(turn);
+      const hit = azure || openAiKey ? detectAzureLimit(turn) : bedrock ? detectBedrockLimit(turn) : adapter.detectLimit(turn);
       const bedrockRefusal = bedrock ? detectBedrockRefusal(turn) : null;
-      const refusal = azure ? detectAzureSignOut(turn) : bedrock ? (bedrockRefusal?.message ?? null) : adapter.detectSignOut(turn);
+      const refusal = azure
+        ? detectAzureSignOut(turn)
+        : openAiKey
+          ? detectOpenAiKeyRefusal(turn)
+          : bedrock
+            ? (bedrockRefusal?.message ?? null)
+            : adapter.detectSignOut(turn);
       // A suspected limit counts only once a live reading taken after the turn shows a full window.
       const problem: Problem | null =
         hit && (!hit.suspected || (accountId !== null && (await this.confirmFull(accountId, endedAt))))
@@ -2725,7 +2777,11 @@ export class Service {
       (reason === "limit"
         ? `its ChatGPT account (${account.label}) reached its usage limit`
         : `its ChatGPT account (${account.label}) was signed out`) +
-      (paid ? ` and every other ChatGPT account is out too, so it moved to Azure OpenAI (${next.label}, a paid API billed per token)` : "");
+      (paid
+        ? ` and every other ChatGPT account is out too, so it moved to ${
+            isAzureAccount(next) ? `Azure OpenAI (${next.label}, a paid API billed per token)` : `an OpenAI API key (${next.label}, billed per use)`
+          }`
+        : "");
     try {
       const continuation = await this.continueElsewhere(paseo, agentId, next, why, timeline, "auto");
       this.switchGuard.note(agentId, now);
@@ -5138,7 +5194,7 @@ export class Service {
       FAMILIES.filter((family) => state.accounts.filter((other) => other.family === family && canStandIn(other, now, null, this.usage.get(other.id))).length > 1),
     );
     const visibleAccounts = state.accounts.filter((account) =>
-      account.family !== "antigravity" || account.kind !== "main" || account.signedIn || (counts.get(account.id) ?? 0) > 0,
+      account.family !== "antigravity" || account.kind !== "main" || account.signedIn || account.priority !== undefined || (counts.get(account.id) ?? 0) > 0,
     );
     const accounts: AccountView[] = visibleAccounts.map((account) => {
       const ceiling = quotaCeilingHit(account, this.usage.get(account.id), now, null);
@@ -5704,12 +5760,40 @@ export class Service {
     if (this.paseo) void this.alignSessions(this.paseo).catch((error: unknown) => log("aligning agents failed", error));
   }
 
+  /** Compare and write under the store lock so a stale drag or Undo cannot erase a newer edit. */
+  async reorderAccounts(family: Family, expected: OrderEntry[], orderedIds: string[]): Promise<void> {
+    await this.store.update((draft) => {
+      // The view can omit an unused, signed-out CLI login. Never omit a numbered account.
+      const accounts = inOrder(accountsOf(draft, family).filter((entry) => {
+        if (entry.auth === "api") return false;
+        if (hiddenLogin(entry)) return expected.some((item) => item.id === entry.id);
+        return true;
+      }));
+      if (!isDeepStrictEqual(orderSnapshot(accounts), expected)) {
+        throw new Error("The accounts changed. Check their order and try again.");
+      }
+      if (family === "pi" || orderedIds.length > 9 || new Set(orderedIds).size !== orderedIds.length ||
+          orderedIds.some((id) => !accounts.some((entry) => entry.id === id))) {
+        throw new Error("Invalid account order.");
+      }
+      for (const account of accounts) {
+        const index = orderedIds.indexOf(account.id);
+        if (index < 0) delete account.priority;
+        else account.priority = index + 1;
+      }
+    });
+  }
+
   async setPriority(accountId: string, priority: number | null): Promise<void> {
     await this.store.update((draft) => {
       const account = findAccount(draft, accountId);
       if (!account) throw new Error("That account no longer exists.");
-      if (priority === null) delete account.priority;
-      else account.priority = priority;
+      if (account.family === "pi" || account.auth === "api") {
+        if (priority !== null) throw new Error("This account cannot be ordered.");
+        delete account.priority;
+        return;
+      }
+      moveAccount(accountsOf(draft, account.family), account, priority);
     });
   }
 
@@ -5922,39 +6006,141 @@ export class Service {
     await this.refreshLaunchers().catch((error: unknown) => log("could not write the shell launchers", error));
   }
 
-  /** Removes an account. Moving its agents can outlast the RPC: see `answerBy`. */
-  async remove(paseo: PaseoApi, accountId: string, signOut = false): Promise<{ affected: number; moves: ReopenSummary }> {
-    const replyBy = Date.now() + REPLY_WAIT_MS;
+  /**
+   * The conversations that keep `account` from being removed: started ones (a ChatGPT thread then
+   * holds the account's encrypted reasoning) of a provider whose conversations can't move to another
+   * account, running on it. Removing it would strand them. None for Claude and Pi: theirs move with their agents.
+   */
+  private async heldOn(paseo: PaseoApi, state: StoredState, account: StoredAccount, listed?: readonly AgentInfo[]): Promise<AgentInfo[]> {
+    if (this.adapters[account.family].portable) return [];
+    const families = await this.families.resolve(paseo);
+    const agents = listed ?? (await listAgents(paseo, false)).agents;
+    return agents.filter(
+      (agent) =>
+        !agent.archived &&
+        familyOf(state, families, agent) === account.family &&
+        agent.hasHistory &&
+        (state.bindings[agent.id]?.accountId ?? state.sessions[agent.id]?.accountId) === account.id,
+    );
+  }
+
+  /** The conversations that keep an account from being removed (see `heldOn`), for the Remove dialog to offer archiving them. */
+  async heldConversations(paseo: PaseoApi, accountId: string): Promise<Array<{ agentId: string; title: string | null }>> {
     this.attach(paseo);
     const state = await this.store.read();
+    const account = findAccount(state, accountId);
+    if (!account) throw new Error("That account no longer exists.");
+    return (await this.heldOn(paseo, state, account)).map((agent) => ({ agentId: agent.id, title: agent.title }));
+  }
+
+  /**
+   * Archives the conversations among `wanted` that keep `account` from being removed, and returns the
+   * ones it archived; `leftAlone` gets why it left any of the others. Their work stays in the user's files
+   * and their history in Paseo. Archiving stops what an agent is doing, so one at work (see `atWork`)
+   * is left alone, looked at once more right before. So is one with a sub-agent still open that isn't
+   * being archived too, since Paseo archives sub-agents with it; sub-agents go first. It stops
+   * starting more after `ARCHIVE_WAIT_MS`: the ones left still keep the account, for another try.
+   */
+  private async archiveHeld(paseo: PaseoApi, account: StoredAccount, wanted: ReadonlySet<string>, leftAlone: Map<string, string>): Promise<string[]> {
+    const until = Date.now() + ARCHIVE_WAIT_MS;
+    // Background ones too, which Paseo lists only when asked: it archives a background sub-agent with its parent all the same.
+    const { agents } = await listAgents(paseo, false, true);
+    const remaining = new Map((await this.heldOn(paseo, await this.store.read(), account, agents)).filter((agent) => wanted.has(agent.id)).map((agent) => [agent.id, agent]));
+    const children = new Map<string, string[]>();
+    for (const agent of agents) {
+      if (agent.parentId && agent.parentId !== agent.id) children.set(agent.parentId, [...(children.get(agent.parentId) ?? []), agent.id]);
+    }
+    const archived: string[] = [];
+    const gone = new Set<string>();
+    const open = (agentId: string) => (children.get(agentId) ?? []).filter((child) => !gone.has(child));
+    const archive = async (agentId: string): Promise<void> => {
+      remaining.delete(agentId);
+      try {
+        const latest = await findAgent(paseo, agentId);
+        if (latest === undefined) {
+          leftAlone.set(agentId, "Paseo couldn't say what it's doing just now");
+          return;
+        }
+        // Archived or gone meanwhile, it no longer keeps the account.
+        if (latest === null || latest.archived) {
+          gone.add(agentId);
+          return;
+        }
+        const why = atWork(latest);
+        if (why) {
+          leftAlone.set(agentId, why);
+          return;
+        }
+        await paseo.agents.ref(agentId).archive();
+        archived.push(agentId);
+        gone.add(agentId);
+      } catch (error) {
+        leftAlone.set(agentId, `it couldn't be archived (${describe(error).replace(/\.$/, "")})`);
+      }
+    };
+    for (const agent of remaining.values()) {
+      const why = atWork(agent);
+      if (why) {
+        leftAlone.set(agent.id, why);
+        remaining.delete(agent.id);
+      }
+    }
+    let late = false;
+    while (remaining.size > 0 && !late) {
+      // A sub-agent that stays open (not being archived, or left alone) keeps its parent too.
+      const blocked = [...remaining.keys()].filter((agentId) => open(agentId).some((child) => !remaining.has(child)));
+      for (const agentId of blocked) {
+        leftAlone.set(agentId, SUBAGENTS_OPEN);
+        remaining.delete(agentId);
+      }
+      if (blocked.length > 0) continue;
+      const ready = [...remaining.keys()].filter((agentId) => open(agentId).length === 0);
+      if (ready.length === 0) {
+        // Parents of each other, which Paseo shouldn't allow: neither can go first.
+        for (const agentId of remaining.keys()) leftAlone.set(agentId, SUBAGENTS_OPEN);
+        break;
+      }
+      for (let start = 0; start < ready.length && !late; start += ARCHIVE_BATCH) {
+        late = Date.now() >= until;
+        if (!late) await Promise.all(ready.slice(start, start + ARCHIVE_BATCH).map(archive));
+      }
+    }
+    if (archived.length > 0) console.log(`[ZeroSub] archived ${archived.length} conversation(s) that kept ${account.label} from being removed`);
+    return archived;
+  }
+
+  /**
+   * Removes an account. Moving its agents can outlast the RPC: see `answerBy`. `archive`: conversations
+   * that keep it from being removed (see `heldConversations`) to archive first (see `archiveHeld`); one
+   * not named there is never archived, and it still keeps the account.
+   */
+  async remove(
+    paseo: PaseoApi,
+    accountId: string,
+    signOut = false,
+    archive: readonly string[] = [],
+  ): Promise<{ affected: number; moves: ReopenSummary; archived: number }> {
+    const replyBy = Date.now() + REPLY_WAIT_MS;
+    this.attach(paseo);
+    let state = await this.store.read();
     const account = findAccount(state, accountId);
     if (!account) throw new Error("That account no longer exists.");
     if (account.kind === "main") {
       throw new Error("Your CLI login can't be removed here. Sign out with `claude auth logout`, `codex logout`, `grok logout`, `cursor-agent logout`, Antigravity's /logout, or Pi's /logout instead.");
     }
+    let archived: string[] = [];
     if (!this.adapters[account.family].portable) {
-      // These conversations can't move to another ChatGPT account, so removing theirs would strand them.
-      const families = await this.families.resolve(paseo);
-      const stranded = (await listAgents(paseo, false)).agents.filter(
-        (agent) =>
-          familyOf(state, families, agent) === account.family &&
-          agent.hasHistory &&
-          (state.bindings[agent.id]?.accountId ?? state.sessions[agent.id]?.accountId) === accountId,
-      );
-      if (stranded.length > 0) {
-        const one = stranded.length === 1;
-        const elsewhere = !HAND_OFF[account.family] ? "" : ` or continue ${one ? "it" : "them"} on another account from the account button`;
-        // Each one named, so the user can tell which conversations to deal with first.
-        const listed = stranded.map(agentLine).join("\n");
-        throw new Error(
-          `${stranded.length} ${FAMILY_LABEL[account.family]} conversation${one ? "" : "s"} still ${one ? "runs" : "run"} on ${account.label} and can't move to another account:\n${listed}\nArchive ${
-            one ? "it" : "them"
-          } (the work stays in your files)${elsewhere}, then remove ${account.label}.`,
-        );
+      // These conversations can't move to another account, so removing theirs would strand them.
+      const leftAlone = new Map<string, string>();
+      if (archive.length > 0) {
+        archived = await this.archiveHeld(paseo, account, new Set(archive), leftAlone);
+        state = await this.store.read();
       }
+      const held = await this.heldOn(paseo, state, account);
+      if (held.length > 0) throw new Error(heldRefusal(account, held, archived.length, leftAlone));
     }
     const affected = Object.entries(state.sessions)
-      .filter(([, session]) => session.accountId === accountId)
+      .filter(([agentId, session]) => session.accountId === accountId && !archived.includes(agentId))
       .map(([agentId]) => agentId);
     // A home kept outside ZeroSub's own `homes/` (where added Claude and Pi accounts are kept) is the
     // user's: removing its account only takes it out of ZeroSub, and its folder, sign-in or key and
@@ -5969,6 +6155,7 @@ export class Service {
         peer.disabled = false;
         preferSubscriptionLogin(draft, peer, removed, this.adapters[peer.family].portable);
       }
+      if (removed?.priority) moveAccount(accountsOf(draft, removed.family), removed, null);
       draft.accounts = draft.accounts.filter((entry) => entry.id !== accountId);
       for (const entry of draft.accounts) {
         if (entry.pausedFor === accountId) delete entry.pausedFor;
@@ -6001,7 +6188,7 @@ export class Service {
     const summary = emptySummary();
     const moves = await this.answerBy(replyBy, this.reconcile(paseo, "removed", affected, new Map([[account.id, account.label]]), { summary }), summary);
     void this.cleanUpHomes(paseo).catch((error: unknown) => log("cleanup failed", error));
-    return { affected: affected.length, moves };
+    return { affected: affected.length, moves, archived: archived.length };
   }
 
   // ------------------------------------------------------------------ Azure OpenAI accounts
@@ -6529,23 +6716,27 @@ export class Service {
   }
 
   /**
-   * Adds an isolated API account with an optional proxy.
+   * Adds an API-key account: a Claude or Pi one (an Anthropic API key, optionally sent to another
+   * base URL, with an optional proxy), an Antigravity one (a key for a Gemini-compatible gateway at a
+   * required base URL, with an optional proxy), or a ChatGPT one (an OpenAI API key, always to
+   * OpenAI's API). Set up in `homes/`, then moved to where the family's accounts are kept (see `placeHomes`).
    */
   async addApiAccount(
-    input: ApiAccountInput & { label: string; key: string; proxy?: string; family?: "claude" | "pi" | "antigravity"; shareSessions?: boolean },
+    input: ApiAccountInput & { label: string; key: string; proxy?: string; family?: "claude" | "codex" | "pi" | "antigravity"; shareSessions?: boolean },
   ): Promise<string> {
     // Pi's are an Anthropic API key and nothing else, so its form sends no kind; Claude's always says which.
     const family = input.family ?? (input.keyKind ? "claude" : "pi");
     const keyKind = input.keyKind ?? "api_key";
     const adapter = this.adapters[family];
     if (!adapter.setApi) throw new Error("API accounts aren't supported here.");
-    if (family === "pi" && keyKind !== "api_key") throw new Error("Pi accounts use an API key (x-api-key), not an auth token.");
+    if (family !== "claude" && keyKind !== "api_key") throw new Error(`${FAMILY_LABEL[family]} accounts use an API key, not an auth token.`);
     this.canShareSessions(family, input.shareSessions === true);
     const baseUrl = apiBaseUrl(family, input.baseUrl);
     const proxy = input.proxy?.trim() ? normalizeProxy(input.proxy) : null;
+    if (proxy && !adapter.setProxy) throw new Error(`${FAMILY_LABEL[family]} accounts can't have a proxy of their own.`);
     const key = input.key.trim();
     if (!key) throw new Error(family === "pi" ? "Enter the API key." : "Enter the API key or token.");
-    const identity = apiIdentity(baseUrl, keyDigest(key));
+    const identity = apiIdentity(family, baseUrl, keyDigest(key));
     const duplicate = accountsOf(await this.store.read(), family).find((account) => sameApiIdentity(account.identity, identity));
     if (duplicate) throw new Error(`That key is already added as "${duplicate.label}".`);
 
@@ -6612,7 +6803,7 @@ export class Service {
       if (isBedrockAccount(account)) throw new Error(`${account.label} is an AWS Bedrock account: change its credentials from its own settings.`);
       if (account.auth !== "api" || !account.home || !adapter.setApi) throw new Error(`${account.label} signs in with a subscription, not an API key.`);
       // A kept key stays on its base URL (the adapter refuses to move it), so its identity holds.
-      const identity = key ? apiIdentity(baseUrl, keyDigest(key)) : null;
+      const identity = key ? apiIdentity(account.family, baseUrl, keyDigest(key)) : null;
       if (identity) {
         const duplicate = accountsOf(await this.store.read(), account.family).find((entry) => entry.id !== account.id && sameApiIdentity(entry.identity, identity));
         if (duplicate) throw new Error(`That key is already added as "${duplicate.label}".`);
@@ -6709,7 +6900,7 @@ export class Service {
         );
       }
     }
-    const identity = apiIdentity(baseUrl, keyDigest(key));
+    const identity = apiIdentity("pi", baseUrl, keyDigest(key));
     let account: StoredAccount | undefined;
     await this.store.update((draft) => {
       if (draft.accounts.some((entry) => entry.home && resolve(entry.home) === home)) throw new Error(`${shown} is already added.`);
@@ -7505,13 +7696,19 @@ function paidFallbackNote(account: StoredAccount): string {
   if (isAzureAccount(account)) {
     return `Every ChatGPT subscription account is out, so this runs on ${account.label}: Azure OpenAI, a paid API billed per token. New agents go back to a ChatGPT account once one has room.`;
   }
+  if (account.family === "codex") {
+    return `Every ChatGPT subscription account is out, so this runs on ${account.label}: an OpenAI API key, billed per use. New agents go back to a ChatGPT account once one has room.`;
+  }
   return `Every Claude subscription account is out, so this runs on ${account.label}: an API key, billed per use. It moves back to a Claude account once one has room.`;
 }
 
-/** What tells an API key's account from another: where the key goes, and a short hash of the key. */
-/** Anthropic's API, which a blank base URL means too. */
-
-function apiIdentity(baseUrl: string | null, digest: string): string {
+/**
+ * What tells an API key's account from another: where the key goes, and a short hash of the key.
+ * A Claude or Pi key with a blank base URL, or Anthropic's, goes to `anthropic`; a ChatGPT one
+ * always goes to OpenAI's API (`OPENAI_API_IDENTITY`).
+ */
+function apiIdentity(family: Family, baseUrl: string | null, digest: string): string {
+  if (family === "codex") return `${OPENAI_API_IDENTITY}|${digest}`;
   return `api|${baseUrl === null || baseUrl === ANTHROPIC_API ? "anthropic" : baseUrl}|${digest}`;
 }
 
@@ -7709,9 +7906,12 @@ function toAgentInfo(agent: AgentSnapshot): AgentInfo {
     title: agent.title ?? null,
     continuedFrom: agent.labels?.[CONTINUED_FROM_LABEL] ?? null,
     workspaceId: agent.workspaceId ?? null,
+    parentId: agent.labels?.[PARENT_LABEL]?.trim() || null,
+    asking: (agent.pendingPermissions?.length ?? 0) > 0,
     lastMessageAt: Date.parse(agent.lastUserMessageAt ?? "") || 0,
     updatedAt: Date.parse(agent.updatedAt) || 0,
     backgroundWork: (agent as { backgroundWork?: { count?: number } }).backgroundWork?.count ?? 0,
+    waitingOn: (agent as { waitingOn?: number | null }).waitingOn ?? 0,
     modeId: agent.currentModeId ?? null,
     named: metadata ? metadata[AGENT_METADATA_KEY] === agent.id : null,
     model: agent.model ?? agent.runtimeInfo?.model ?? null,
@@ -7830,4 +8030,29 @@ function log(message: string, error: unknown): void {
 
 export function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** The signed-out Antigravity CLI login, which Accounts leaves out until it has a number or agents. */
+function hiddenLogin(entry: StoredAccount): boolean {
+  return entry.family === "antigravity" && entry.kind === "main" && !entry.signedIn && entry.priority === undefined;
+}
+
+/** Insert in the same order the cards show. Only the numbered prefix participates in routing. */
+function moveAccount(family: StoredAccount[], account: StoredAccount, position: number | null): void {
+  // Skip the hidden login: numbering it would take the place of a card shown ahead of the chosen one.
+  const others = inOrder(family.filter((entry) => entry !== account && entry.auth !== "api" && !hiddenLogin(entry)));
+  const numbered = others.filter((entry) => entry.priority !== undefined).length;
+  if (position !== null) {
+    if (position > others.length + 1) throw new Error("That position no longer exists. Refresh Accounts and try again.");
+    if (numbered >= 9 && account.priority === undefined) throw new Error("Clear a position before adding another account to the order.");
+    others.splice(position - 1, 0, account);
+  } else {
+    delete account.priority;
+  }
+  // Fill gaps before the chosen position and repair old ties, without numbering the rest.
+  const count = position === null ? numbered : Math.max(numbered + 1, position);
+  others.forEach((entry, index) => {
+    if (index < Math.min(count, 9)) entry.priority = index + 1;
+    else delete entry.priority;
+  });
 }
