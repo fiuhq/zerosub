@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AccountView, Usage, UsageWindow } from "./model";
-import { compareUpNext, upNextOrder, upNextRank } from "./up-next";
+import { compareUpNext, UP_NEXT_LINES, upNextOrder, upNextRank } from "./up-next";
 
 const NOW = Date.parse("2026-10-29T12:00:00Z");
 const inHours = (hours: number) => new Date(NOW + hours * 3_600_000).toISOString();
@@ -120,6 +120,60 @@ describe("upNextOrder", () => {
     expect(roles(upNextOrder([team, max], NOW, undefined, DEFAULT_FIRST))).toEqual([
       ["claude-max", "switch"],
       ["claude-team", "start"],
+    ]);
+  });
+
+  it("starts new agents on an Antigravity gateway chosen as the default even while they are spread", () => {
+    const google = view("antigravity-google", 0, 32, { family: "antigravity" });
+    const gateway = view("antigravity-gateway", 0, 32, { family: "antigravity", auth: "api", isDefault: true });
+    expect(roles(upNextOrder([google, gateway], NOW, undefined, SPREAD))).toEqual([
+      ["antigravity-google", "switch"],
+      ["antigravity-gateway", "start"],
+    ]);
+  });
+
+  it("follows the user's order before spare quota, with a full account after every open one", () => {
+    const first = { ...team, priority: 1 };
+    expect(roles(upNextOrder([max, first], NOW, undefined, SPREAD))).toEqual([
+      ["claude-team", "here"],
+      ["claude-max", null],
+    ]);
+    const full = view("claude-full", 100, 10, { priority: 1 });
+    expect(roles(upNextOrder([full, max], NOW, undefined, SPREAD))).toEqual([
+      ["claude-max", "here"],
+      ["claude-full", null],
+    ]);
+  });
+
+  it("sends new agents past a numbered account at its switch line, as routing does", () => {
+    const first = view("claude-first", 10, 94, { priority: 1, usage: usage(fiveHour(82, 2), weekly(10, 94)) });
+    const room = view("claude-room", 10, 94, { usage: usage(fiveHour(10, 2), weekly(10, 94)) });
+    expect(roles(upNextOrder([first, room], NOW, UP_NEXT_LINES, SPREAD))).toEqual([
+      ["claude-first", null],
+      ["claude-room", "here"],
+    ]);
+    expect(roles(upNextOrder([first, room], NOW, undefined, SPREAD))).toEqual([
+      ["claude-first", "here"],
+      ["claude-room", null],
+    ]);
+  });
+
+  it("names the server's pick at its switch line when no account has room to take new agents from it", () => {
+    const first = view("claude-first", 10, 94, { priority: 1, usage: usage(fiveHour(82, 2), weekly(10, 94)) });
+    const near = view("claude-near", 10, 94, { usage: usage(fiveHour(75, 2), weekly(10, 94)) });
+    expect(roles(upNextOrder([first, near], NOW, UP_NEXT_LINES, { ...SPREAD, paced: "claude-first" }))).toEqual([
+      ["claude-first", "here"],
+      ["claude-near", null],
+    ]);
+  });
+
+  it("starts new agents on the first number when the default is out, even at its switch line", () => {
+    const out = view("claude-out", 10, 94, { isDefault: true, status: "limited" });
+    const first = view("claude-first", 10, 94, { priority: 1, usage: usage(fiveHour(82, 2), weekly(10, 94)) });
+    const room = view("claude-room", 10, 94, { usage: usage(fiveHour(10, 2), weekly(10, 94)) });
+    expect(roles(upNextOrder([out, first, room], NOW, UP_NEXT_LINES, DEFAULT_FIRST)).slice(0, 2)).toEqual([
+      ["claude-first", "here"],
+      ["claude-room", null],
     ]);
   });
 

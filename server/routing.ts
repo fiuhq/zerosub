@@ -1,5 +1,5 @@
 import { accountPeak, capsAccount, windowScope } from "../shared/format";
-import { isAzureAccount, isBedrockAccount, onAnthropicApi, onCodexApiKey, PACE_GATE_PERCENT, WEEK_NEARLY_USED_PERCENT, type Family, type PaceView, type Usage, type UsageWindow } from "../shared/model";
+import { isAzureAccount, isBedrockAccount, onAnthropicApi, onCodexApiKey, OPENAI_API_IDENTITY, PACE_GATE_PERCENT, WEEK_NEARLY_USED_PERCENT, type Family, type PaceView, type Usage, type UsageWindow } from "../shared/model";
 import { compareUpNext, isLongWindow, upNextRank } from "../shared/up-next";
 import { FIVE_HOUR_MINUTES, WEEK_MINUTES } from "./codex";
 import {
@@ -41,6 +41,11 @@ export const PENDING_FIVE_HOUR_PERCENT = 10;
 export const PENDING_WEEKLY_PERCENT = 2;
 /** How long a placement counts as pending, until a usage reading can show it. */
 export const PENDING_MS = 600_000;
+/**
+ * The least weekly % an account must have left for its unused week to steer a new Claude agent, as
+ * the near weekly reset rule asks of ChatGPT accounts.
+ */
+const WEEKLY_ROOM_MIN_LEFT_PERCENT = 100 - NEAR_RESET_MAX_USED_PERCENT;
 
 export function isLimited(account: StoredAccount, now: number): boolean {
   if (!account.limitedUntil) return false;
@@ -122,7 +127,8 @@ export function isLastResort(account: StoredAccount): boolean {
  * An account `paidApiFallback` lets routing move work onto by itself once no subscription account of
  * the family can stand in: a marked stand-in (`isLastResort`), whatever `paidApi` (the preference)
  * says, as on main; and, only with it on, a Claude account on an API key or token that goes to
- * Anthropic's own API (`keyOnAnthropicApi`). Like the marked ones, it's billed per use, it's left
+ * Anthropic's own API (`keyOnAnthropicApi`), or a ChatGPT account on an OpenAI API key
+ * (`keyOnOpenAiApi`). Like the marked ones, it's billed per use, it's left
  * again once a subscription account has room, and it can always be picked by hand, or made the
  * default. With the preference off, a Claude key is an account like any other the user chose, and a
  * key on another endpoint (a gateway or a third-party service) always is: whole conversations don't
@@ -130,7 +136,17 @@ export function isLastResort(account: StoredAccount): boolean {
  * own settings form, error and token counts (see `isLastResort`).
  */
 export function isPaidStandIn(account: StoredAccount, paidApi: boolean): boolean {
-  return isLastResort(account) || (paidApi && account.family === "claude" && account.auth === "api" && keyOnAnthropicApi(account));
+  if (isLastResort(account)) return true;
+  if (!paidApi || account.auth !== "api") return false;
+  return account.family === "claude" ? keyOnAnthropicApi(account) : account.family === "codex" && keyOnOpenAiApi(account);
+}
+
+/**
+ * Whether a ChatGPT API-key account's key goes to OpenAI's own API, as its identity records it
+ * (`api|openai|<hash>`, written when it's added). An account without one counts as elsewhere.
+ */
+export function keyOnOpenAiApi(account: StoredAccount): boolean {
+  return account.identity?.startsWith(`${OPENAI_API_IDENTITY}|`) === true;
 }
 
 /**
@@ -238,6 +254,26 @@ export function paceScore(usage: Usage | null | undefined, pending: number, now:
   };
 }
 
+/**
+ * How fast an account would have to use its week to use all of it: the weekly % it has left (less
+ * agents just placed) per hour until its weekly reset. Higher means more of its week is at risk of
+ * resetting unused. Only the account-wide weekly window counts, never one model's. The hours are
+ * floored at one 5-hour window, since no account can use its week faster than that window lets it,
+ * so a reset minutes away doesn't make the score explode. An account with less than `minLeft` left
+ * (`WEEKLY_ROOM_MIN_LEFT_PERCENT` unless given) scores 0. Any reading whose weekly reset is still ahead
+ * counts, Claude Code's cached copy too, which is often all an idle account has; `null` when there
+ * is none, or its reset has passed.
+ */
+export function weeklyRoomScore(usage: Usage | null | undefined, pending: number, now: number, minLeft = WEEKLY_ROOM_MIN_LEFT_PERCENT): number | null {
+  const week = usage ? weeklyWindow(usage) : undefined;
+  if (!week || !Number.isFinite(week.usedPercent) || !week.resetsAt) return null;
+  const reset = Date.parse(week.resetsAt);
+  if (!Number.isFinite(reset) || reset <= now) return null;
+  const left = 100 - week.usedPercent - PENDING_WEEKLY_PERCENT * pending;
+  if (left < minLeft) return 0;
+  return left / (Math.max(FIVE_HOUR_MS, reset - now) / 3_600_000);
+}
+
 /** `paceScore` broken into the parts an account card draws. */
 export function paceView(usage: Usage | null | undefined, pending: number, now: number): PaceView {
   const pace = paceScore(usage, pending, now);
@@ -286,9 +322,21 @@ function withPending(usage: Usage | null | undefined, pending: number): Usage | 
  * `WEEK_NEARLY_USED_PERCENT` of its week goes behind those; Up next orders each group, and a full
  * window that caps an account still ranks it last, gate or not.
  *
+ * The user's order (`StoredAccount.priority`) comes before the gate and the room left: of the accounts
+ * without a full window, the lowest number wins, and unnumbered ones follow. With no numbers set the
+ * order is the one above.
+ *
  * With `paidFallback` (the `paidApiFallback` preference), a usable paid API account (`isPaidStandIn`)
  * is chosen once no subscription account can stand in; without it, never.
+ *
+ * With `weeklyRoom` (a new Claude agent, see `chooseAccount`), the accounts outside the 5-hour gate
+ * rank by `weeklyRoomScore` first, highest first, and the usual ranking breaks ties. Only when every
+ * candidate has a weekly reading: an account without one could be the one most at risk, so a guess
+ * isn't made, and the usual ranking decides alone.
  */
+/** `StoredAccount.priority` of an account without one: after every numbered account. */
+const UNRANKED = 10;
+
 export function mostAvailable(
   state: StoredState,
   family: Family,
@@ -299,6 +347,7 @@ export function mostAvailable(
   paidFallback = false,
   pacing?: Pacing,
   model?: string | null,
+  weeklyRoom = false,
 ): StoredAccount | undefined {
   const preferred = defaultAccount(state, family)?.id;
   const open = accountsOf(state, family).filter((account) => !exclude.has(account.id));
@@ -325,6 +374,16 @@ export function mostAvailable(
   // goes after them: a 5-hour hold recovers within hours, a spent week locks the account out for days.
   const heldOrder = (a: StoredAccount, b: StoredAccount) =>
     tier.get(a.id) === 1 && tier.get(b.id) === 1 ? paces.get(a.id)!.fiveHour - paces.get(b.id)!.fiveHour : 0;
+  // With `weeklyRoom`, the accounts not held back rank by the week most at risk of resetting unused
+  // first, most room per hour first, and Up next breaks ties. An account at a switch-early line never
+  // passes one under it this way. Only when every candidate has a weekly reading: one without could be
+  // the one most at risk.
+  const rooms = new Map(weeklyRoom ? candidates.map((account) => [account.id, weeklyRoomScore(usageOf(account.id), pendingOf(account), now)]) : []);
+  const byRoom = rooms.size > 0 && [...rooms.values()].every((room) => room !== null);
+  const roomOrder = (a: StoredAccount, b: StoredAccount) =>
+    byRoom && tier.get(a.id) === 0 && tier.get(b.id) === 0 && ranks.get(a.id)!.tier === ranks.get(b.id)!.tier ? (rooms.get(b.id) ?? 0) - (rooms.get(a.id) ?? 0) : 0;
+  // The user's order goes before all of that, but a full window still ranks last.
+  const full = (account: StoredAccount) => (tier.get(account.id) === 3 ? 1 : 0);
   const rank = (account: StoredAccount) => [
     pendingOf(account),
     account.id === preferred ? 0 : 1,
@@ -332,7 +391,8 @@ export function mostAvailable(
     Date.parse(account.createdAt) || 0,
   ];
   candidates.sort((a, b) => {
-    const order = tier.get(a.id)! - tier.get(b.id)! || heldOrder(a, b) || compareUpNext(ranks.get(a.id)!, ranks.get(b.id)!);
+    const order = full(a) - full(b) || (a.priority ?? UNRANKED) - (b.priority ?? UNRANKED) ||
+      tier.get(a.id)! - tier.get(b.id)! || heldOrder(a, b) || roomOrder(a, b) || compareUpNext(ranks.get(a.id)!, ranks.get(b.id)!);
     if (order !== 0) return order;
     const left = rank(a);
     const right = rank(b);
@@ -433,7 +493,7 @@ export function reservedElsewhere(state: StoredState, projectId: string | null |
  * a paid stand-in: its first turn hits the limit and spends the reset, as it would with paid fallback
  * off. Signed-out, disabled and budget-limited accounts never count, nor does any API account or
  * login on an API key. Accounts in `exclude` (set aside for other projects) never count.
- * Preferred: the default, then the CLI login, then the most resets left.
+ * Preferred: the user's order (`priority`), the default, then the CLI login, then the most resets left.
  */
 export function withBankedReset(
   state: StoredState,
@@ -453,13 +513,16 @@ export function withBankedReset(
       return !quotaCeilingHit(account, usage, now, null) && !!resets && resets.available > 0 && resets.usableNow;
     })
     .sort((a, b) =>
+      (a.priority ?? UNRANKED) - (b.priority ?? UNRANKED) ||
       (a.id === preferred ? 0 : 1) - (b.id === preferred ? 0 : 1) ||
       (a.kind === "main" ? 0 : 1) - (b.kind === "main" ? 0 : 1) ||
       left(b) - left(a))[0];
 }
 
-
-/** Prefer a weekly reset within a day only when every usable account has fresh, complete usage. Accounts in `exclude` are never picked. */
+/**
+ * Prefer a weekly reset within a day only when every usable account has fresh, complete usage. Of
+ * those, the user's order (`priority`) first, then the soonest reset. Accounts in `exclude` are never picked.
+ */
 function soonestWeeklyReset(state: StoredState, family: Family, usageOf: RouteInput["usageOf"], now: number, exclude: ReadonlySet<string> = new Set()): StoredAccount | undefined {
   // An API account, or a login on an API key, has no plan windows, and is never preferred for a reset coming up.
   const candidates = accountsOf(state, family).filter((account) => isUsable(account, now, null, usageOf(account.id)) && account.auth !== "api" && !onCodexApiKey(account) && !exclude.has(account.id));
@@ -478,7 +541,8 @@ function soonestWeeklyReset(state: StoredState, family: Family, usageOf: RouteIn
     const weekly = usage!.windows.find((window) => window.minutes === WEEK_MINUTES)!;
     return usage!.windows.every((window) => window.usedPercent <= NEAR_RESET_MAX_USED_PERCENT) &&
       Date.parse(weekly.resetsAt!) - now <= NEAR_RESET_MS;
-  }).sort((a, b) => Date.parse(a.usage!.windows.find((window) => window.minutes === WEEK_MINUTES)!.resetsAt!) -
+  }).sort((a, b) => (a.account.priority ?? UNRANKED) - (b.account.priority ?? UNRANKED) ||
+    Date.parse(a.usage!.windows.find((window) => window.minutes === WEEK_MINUTES)!.resetsAt!) -
     Date.parse(b.usage!.windows.find((window) => window.minutes === WEEK_MINUTES)!.resetsAt!))[0]?.account;
 }
 
@@ -620,15 +684,31 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
   // The project's account comes before the default and before spreading, but not before an account
   // chosen for this agent or one a limit or switch early moved it to, nor a thread that can't move.
   const dedicated = projectAccount(state, input.family, input.projectId);
-  if (dedicated && (!account || (binding?.source === "balance" && (input.portable || fresh)))) {
+  if (dedicated && (input.portable || fresh) && (!account || binding?.source === "balance")) {
     account = dedicated;
     if (!input.portable && bound?.id !== dedicated.id) bind = { accountId: dedicated.id, source: "thread", at };
   }
-  if (!account && fresh && input.balanceNewAgents && accounts.length > 1) {
+  const preferred = defaultAccount(state, input.family);
+  // A gateway-only model may be absent on Google's login. Respect an explicitly chosen
+  // Antigravity gateway default before balancing across the subscription accounts.
+  const gatewayDefault = input.family === "antigravity" && preferred?.auth === "api" && state.defaults.antigravity === preferred.id;
+  if (!account && fresh && input.balanceNewAgents && accounts.length > 1 && !gatewayDefault) {
     // An agent of no known project spreads over the shared accounts only, as Up next shows.
     const kept = input.projectId ? reserved : new Set(state.projects.map((rule) => rule.accountId));
-    const nearReset = input.family === "codex" ? soonestWeeklyReset(state, input.family, input.usageOf, input.now, kept) : undefined;
-    account = nearReset ?? mostAvailable(state, input.family, input.usageOf, input.now, kept, input.early, input.paidFallback, pacing, input.model);
+    const ranked = mostAvailable(state, input.family, input.usageOf, input.now, kept, input.early, input.paidFallback, pacing, input.model);
+    const near = input.family === "codex" ? soonestWeeklyReset(state, input.family, input.usageOf, input.now, kept) : undefined;
+    // The order comes first: a reset coming up only chooses between accounts with the same number.
+    const nearReset = near && (near.priority ?? UNRANKED) <= (ranked?.priority ?? UNRANKED) ? near : undefined;
+    // A new Claude agent goes where the most of a week would otherwise reset unused (see
+    // `weeklyRoomScore`), if that's more than the usual pick's own, counted without the 20% it needs:
+    // under that, an account can't win on its week, but isn't passed over for one with less at risk.
+    // It says so only when that changed the pick.
+    const weeklyRoom = input.family === "claude" && !nearReset
+      ? mostAvailable(state, input.family, input.usageOf, input.now, kept, input.early, input.paidFallback, pacing, input.model, true)
+      : undefined;
+    const rate = (candidate: StoredAccount) => weeklyRoomScore(input.usageOf(candidate.id), input.pendingOf?.(candidate.id) ?? 0, input.now, 0) ?? 0;
+    const byWeek = weeklyRoom && ranked && rate(weeklyRoom) > rate(ranked) ? weeklyRoom : undefined;
+    account = nearReset ?? byWeek ?? ranked;
     // A banked reset is free, so it goes before a paid stand-in, as it does when a turn hits a limit.
     if (account && standIn(account) && input.autoRedeem) {
       account = withBankedReset(state, input.family, input.usageOf, input.now, kept) ?? account;
@@ -636,19 +716,28 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
     // An agent that can move isn't bound to a paid stand-in (Bedrock): it's only there until a
     // subscription account has room. A thread that can't move (Azure's) is, as it lives there.
     if (account && !(input.portable && standIn(account))) {
-      bind = { accountId: account.id, source: "balance", at, selectionReason: nearReset ? "weekly_reset" : "headroom" };
+      const selectionReason = nearReset ? "weekly_reset" : account.id === byWeek?.id ? "weekly_room" : "headroom";
+      bind = { accountId: account.id, source: "balance", at, selectionReason };
     }
   }
   if (!account) {
     // An existing Codex thread ZeroSub never routed (imported from the user's own CLI, or started
     // while ZeroSub was off) ran on the CLI login, so it belongs to that login: on any other account
     // its encrypted reasoning can't be read. Only a brand-new agent follows the default.
-    const unrouted = !input.portable && !fresh && !state.sessions[input.agentId] ? mainAccount(state, input.family) : undefined;
-    account = unrouted ?? defaultAccount(state, input.family);
+    const session = state.sessions[input.agentId];
+    let settled = !input.portable && !fresh && !session ? mainAccount(state, input.family) : undefined;
+    if (input.family === "antigravity" && !input.portable && !fresh) {
+      // A CLI conversation may predate ZeroSub and its account row. Leave the
+      // original launch environment in place instead of opening it on a gateway.
+      const previous = session ? findAccount(state, session.accountId) : settled;
+      if (previous?.family !== input.family) return null;
+      settled = previous;
+    }
+    account = settled ?? dedicated ?? preferred;
     // A default set aside for another project yields to a shared account, when there is one.
     // It keeps an agent on the shared account it already runs on, so shifting usage doesn't move it.
-    if (account && !unrouted && reserved.has(account.id)) {
-      const running = findAccount(state, state.sessions[input.agentId]?.accountId);
+    if (account && !settled && reserved.has(account.id)) {
+      const running = findAccount(state, session?.accountId);
       const stays = running && running.family === input.family && isUsable(running, input.now, input.model, input.usageOf(running.id)) && !reserved.has(running.id);
       account = (stays ? running : mostAvailable(state, input.family, input.usageOf, input.now, reserved, input.early)) ?? account;
     }
@@ -712,6 +801,37 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
     }
   }
   return { account, bind, skipped, nextPick };
+}
+
+/** Recheck a fresh Codex route with the catalogs read under its candidate logins. */
+export function chooseCodexAccount(
+  state: StoredState,
+  input: RouteInput,
+  catalogs: ReadonlyMap<string, ReadonlySet<string>>,
+): RouteDecision | null {
+  const route = chooseAccount(state, input);
+  const model = input.model;
+  if (!route || !model || catalogs.get(route.account.id)?.has(model) !== false) return route;
+
+  // A deliberate account choice must report the mismatch instead of moving the new conversation.
+  if (route.bind?.source === "user" || state.bindings[input.agentId]?.accountId === route.account.id) {
+    throw new CodexModelUnavailable(model, route.account.label);
+  }
+  // Project rules hold here too: an account set aside for another project (any project's, when the agent's own
+  // is unknown, as balancing reads it) is no alternate, so the agent gets the refusal instead of landing there.
+  const setAside = input.projectId ? reservedElsewhere(state, input.projectId) : new Set(state.projects.map((rule) => rule.accountId));
+  const accounts = state.accounts.filter((account) => catalogs.get(account.id)?.has(model) && !setAside.has(account.id));
+  const alternate = chooseAccount({ ...state, accounts }, input);
+  if (alternate && canStandIn(alternate.account, input.now, model, input.usageOf(alternate.account.id))) {
+    return alternate;
+  }
+  throw new CodexModelUnavailable(model, route.account.label);
+}
+
+export class CodexModelUnavailable extends Error {
+  constructor(model: string, account: string) {
+    super(`Codex model "${model}" is unavailable on "${account}". Choose a model that account offers, or select an eligible account that offers "${model}".`);
+  }
 }
 
 /** The account an agent is routed to right now, without side effects (for display). */

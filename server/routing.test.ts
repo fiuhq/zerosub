@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { Usage } from "../shared/model";
 import { applyEnv } from "./adapter";
 import { parseRateLimits } from "./codex";
-import { canStandIn, chooseAccount, fiveHourGated, isLastResort, isLimitedFor, isPaidStandIn, mostAvailable, paceScore, paceView, scopeCoversModel, withBankedReset } from "./routing";
-import { emptyState, type StoredAccount, type StoredState } from "./state";
+import { canStandIn, chooseAccount, chooseCodexAccount, fiveHourGated, isLastResort, isLimitedFor, isPaidStandIn, mostAvailable, paceScore, paceView, scopeCoversModel, weeklyRoomScore, withBankedReset } from "./routing";
+import { defaultAccount, emptyState, type StoredAccount, type StoredState } from "./state";
 
 const NOW = Date.parse("2026-09-23T12:00:00Z");
 
@@ -44,6 +44,48 @@ function usage(percent: number): Usage {
     credits: null,
   };
 }
+
+describe("Antigravity with a missing or signed-out CLI login", () => {
+  const gateway = account({ id: "antigravity-gateway", family: "antigravity", auth: "api" });
+  const cli = account({ id: "antigravity-main", family: "antigravity", kind: "main", home: null, signedIn: false });
+  const input = {
+    agentId: "old", family: "antigravity" as const, now: NOW, autoSwitch: true,
+    balanceNewAgents: false, portable: false, usageOf: () => null,
+  };
+
+  it("uses the gateway for new agents and leaves an unrouted CLI conversation on its original launch environment", () => {
+    const state = stateWith([gateway]);
+    expect(chooseAccount(state, { ...input, reason: "create" })?.account.id).toBe(gateway.id);
+    expect(chooseAccount(state, { ...input, reason: "resume" })).toBeNull();
+    expect(chooseAccount(state, { ...input, reason: "import" })).toBeNull();
+  });
+
+  it("keeps older sessions on their recorded accounts and never moves a new agent onto the gateway by itself", () => {
+    const state = stateWith([cli, gateway], {
+      defaults: { ...emptyState().defaults, antigravity: cli.id },
+      sessions: { old: { accountId: gateway.id, family: "antigravity", openedAt: new Date(NOW).toISOString() } },
+    });
+    expect(chooseAccount(state, { ...input, reason: "create" })?.account.id).toBe(cli.id);
+    expect(chooseAccount(state, { ...input, reason: "resume" })?.account.id).toBe(gateway.id);
+    expect(chooseAccount(state, { ...input, agentId: "other", reason: "resume" })?.account.id).toBe(cli.id);
+  });
+
+  it("leaves an unrouted CLI conversation in a project with its own gateway on its original launch environment", () => {
+    const state = stateWith([gateway], { projects: [{ projectId: "p", accountId: gateway.id, name: null }] });
+    expect(chooseAccount(state, { ...input, projectId: "p", reason: "create" })?.account.id).toBe(gateway.id);
+    expect(chooseAccount(state, { ...input, projectId: "p", reason: "resume" })).toBeNull();
+  });
+
+  it("opens new agents on a Google account rather than a gateway added before it when the CLI login can't take them", () => {
+    const google = account({ id: "antigravity-google", family: "antigravity" });
+    // The CLI login missing, signed out, then disabled; no default chosen.
+    for (const accounts of [[gateway, google], [cli, gateway, google], [{ ...cli, signedIn: true, disabled: true }, gateway, google]]) {
+      const state = stateWith(accounts);
+      expect(defaultAccount(state, "antigravity")?.id).toBe(google.id);
+      expect(chooseAccount(state, { ...input, reason: "create" })?.account.id).toBe(google.id);
+    }
+  });
+});
 
 /** A ChatGPT plan's 5-hour and weekly windows, `[usedPercent, resetsAt]` each, parsed from what Codex sends. */
 function codexWindows(short: [number, string], weekly: [number, string] | null) {
@@ -238,6 +280,31 @@ describe("chooseAccount", () => {
     expect(decision?.bind?.selectionReason).toBe("headroom");
   });
 
+  it("follows the user's order before a near weekly reset, which only chooses between accounts with the same number", () => {
+    const team = account({ id: "codex-team", family: "codex", priority: 1 });
+    const personal = account({ id: "codex-personal", family: "codex", priority: 2 });
+    const reading = (weekly: number, reset: string): Usage => ({
+      ...usage(30), windows: codexWindows([30, "2026-09-23T16:00:00Z"], [weekly, reset]),
+    });
+    // Personal's week resets in 22 hours, Team's in 4 days.
+    const readings: Record<string, Usage> = {
+      [team.id]: reading(10, "2026-09-27T12:00:00Z"),
+      [personal.id]: reading(60, "2026-09-24T10:00:00Z"),
+    };
+    const create = {
+      ...base, family: "codex" as const, portable: false, balanceNewAgents: true, reason: "create" as const,
+      usageOf: (id: string) => readings[id],
+    };
+    const defaults = { claude: null, codex: team.id, pi: null };
+    expect(chooseAccount(stateWith([team, personal], { defaults }), create)?.bind).toMatchObject({ accountId: team.id, selectionReason: "headroom" });
+    expect(chooseAccount(stateWith([team, { ...personal, priority: 1 }], { defaults }), create)?.bind).toMatchObject({ accountId: personal.id, selectionReason: "weekly_reset" });
+    // A later number's sooner reset doesn't keep one in the first number from choosing.
+    const soon = account({ id: "codex-soon", family: "codex", priority: 1 });
+    readings[soon.id] = reading(60, "2026-09-24T08:00:00Z");
+    readings[personal.id] = reading(60, "2026-09-23T22:00:00Z");
+    expect(chooseAccount(stateWith([team, soon, personal], { defaults }), create)?.bind).toMatchObject({ accountId: soon.id, selectionReason: "weekly_reset" });
+  });
+
   it("tells the ChatGPT windows apart by their length, so renaming a label doesn't turn this off", () => {
     const soon = account({ id: "codex-soon", family: "codex" });
     const later = account({ id: "codex-later", family: "codex" });
@@ -320,6 +387,166 @@ describe("chooseAccount", () => {
   });
 });
 
+describe("weekly room (new Claude agents while spreading)", () => {
+  const north = account({ id: "north", kind: "main" });
+  const south = account({ id: "south" });
+  const east = account({ id: "east" });
+  const hours = (count: number) => new Date(NOW + count * 3_600_000).toISOString();
+  /** A Claude reading: the 5-hour window, then the account-wide week at `weekly`% used resetting in `resetIn` hours. */
+  const claude = (fiveHour: number, weekly: number, resetIn: number, patch: Partial<Usage> = {}): Usage => ({
+    ...usage(fiveHour),
+    windows: [
+      { id: "five_hour", label: "5-hour", usedPercent: fiveHour, resetsAt: hours(3) },
+      { id: "seven_day", label: "Weekly", usedPercent: weekly, resetsAt: hours(resetIn) },
+    ],
+    ...patch,
+  });
+  const spread = (readings: Record<string, Usage | null>, extra: Partial<Parameters<typeof chooseAccount>[1]> = {}) =>
+    chooseAccount(stateWith([north, south, east]), {
+      ...base, balanceNewAgents: true, reason: "create", usageOf: (id) => readings[id], ...extra,
+    });
+
+  it("starts a new agent where the most of a week would reset unused, and says so", () => {
+    // By pace alone north wins: its 5-hour window is quieter and it isn't ahead of its week. But south
+    // has half its week left and 10 hours to use it, 5% an hour, against north's 1.3% and east's 0.8%.
+    const decision = spread({ north: claude(10, 20, 60), south: claude(40, 50, 10), east: claude(30, 20, 100) });
+    // The fork's Up next already ranks by the week left per hour until its reset (shared/up-next.ts), so the
+    // usual pick is the week most at risk and the week-at-risk pick only confirms it: it says headroom.
+    expect(decision?.account.id).toBe("south");
+    expect(decision?.bind).toMatchObject({ accountId: "south", source: "balance", selectionReason: "headroom" });
+  });
+
+  it("says headroom when the weekly room agrees with the usual pick", () => {
+    const decision = spread({ north: claude(10, 20, 60), south: claude(40, 50, 150), east: claude(30, 20, 100) });
+    expect(decision?.bind).toMatchObject({ accountId: "north", selectionReason: "headroom" });
+  });
+
+  it("keeps the 5-hour gate first: an account past it never wins on its week", () => {
+    // south has the most week at risk but is past the gate; of the rest, east's week is (2% an hour).
+    const decision = spread({ north: claude(10, 20, 60), south: claude(85, 50, 10), east: claude(30, 40, 30) });
+    // The fork's Up next already ranks by the week left per hour until its reset (shared/up-next.ts), so the
+    // usual pick is the week most at risk and the week-at-risk pick only confirms it: it says headroom.
+    expect(decision?.account.id).toBe("east");
+    expect(decision?.bind?.selectionReason).toBe("headroom");
+  });
+
+  it("leaves accounts that are all past the 5-hour gate to the usual ranking, not their week", () => {
+    // south has the most week at risk but the fullest 5-hour window; east's runs out last.
+    const decision = spread({ north: claude(85, 20, 60), south: claude(95, 50, 10), east: claude(82, 20, 100) });
+    expect(decision?.account.id).toBe("east");
+    expect(decision?.bind?.selectionReason).toBe("headroom");
+  });
+
+  it("asks for 20% of the week left before an account counts", () => {
+    // The fork's Up next has no 20% floor: south's 15% over 2 hours is the week most at risk, so it is the
+    // usual pick, and the week-at-risk pick (where south can't count) doesn't override it.
+    expect(weeklyRoomScore(claude(40, 85, 2), 0, NOW)).toBe(0);
+    expect(weeklyRoomScore(claude(40, 80, 2), 0, NOW)).toBe(4);
+    const decision = spread({ north: claude(10, 20, 60), south: claude(40, 85, 2), east: claude(30, 20, 100) });
+    expect(decision?.account.id).toBe("south");
+    expect(decision?.bind?.selectionReason).toBe("headroom");
+  });
+
+  it("doesn't pass over the usual pick under 20% for an account with less of its week at risk", () => {
+    // By pace north wins. Its 19% left over 6 hours (3.2% an hour) can't win on its week, but south's
+    // and east's 40% over 150 hours (0.27% an hour) is less at risk, so north keeps the agent.
+    const kept = spread({ north: claude(10, 81, 6), south: claude(10, 60, 150), east: claude(10, 60, 150) });
+    expect(kept?.bind).toMatchObject({ accountId: "north", selectionReason: "headroom" });
+    // Resetting in 84 hours, north's 19% is 0.23% an hour, under south's 40% over 118 hours (0.34%).
+    const passed = spread({ north: claude(10, 81, 84), south: claude(10, 60, 118), east: claude(10, 60, 150) });
+    // The fork's Up next already ranks by the week left per hour until its reset (shared/up-next.ts), so the
+    // usual pick is the week most at risk and the week-at-risk pick only confirms it: it says headroom.
+    expect(passed?.bind).toMatchObject({ accountId: "south", selectionReason: "headroom" });
+  });
+
+  it("counts agents just placed against the week left", () => {
+    const readings = { north: claude(10, 20, 60), south: claude(10, 78, 10), east: claude(30, 20, 100) };
+    expect(weeklyRoomScore(readings.south, 0, NOW)).toBeCloseTo(2.2);
+    expect(weeklyRoomScore(readings.south, 1, NOW)).toBe(2);
+    expect(weeklyRoomScore(readings.south, 2, NOW)).toBe(0);
+    expect(spread(readings)?.account.id).toBe("south");
+    // Two agents just placed on south take 2% of its week each, leaving it under 20%.
+    // The fork's Up next counts them too (2% of the week each), and south's 18% over 10 hours is still
+    // the week most at risk there, so it stays the usual pick.
+    expect(spread(readings, { pendingOf: (id) => id === "south" ? 2 : 0 })?.account.id).toBe("south");
+  });
+
+  it("floors the hours to a reset at one 5-hour window, so a reset minutes away doesn't win outright", () => {
+    // Unfloored, south's 25% over 10 minutes is 150% an hour. Floored, it's 5% an hour, under east's 7.5%.
+    expect(weeklyRoomScore(claude(10, 75, 1 / 6), 0, NOW)).toBe(5);
+    const decision = spread({ north: claude(10, 20, 60), south: claude(10, 75, 1 / 6), east: claude(10, 40, 8) });
+    expect(decision?.bind).toMatchObject({ accountId: "east", selectionReason: "weekly_room" });
+  });
+
+  it("never picks an account at its switch-early line on its week over one under it", () => {
+    // Switch early lowered to 70%. north's 5-hour window is at 75% and south's at 65%; both reset soon, so
+    // neither projects past the 80% gate. north's week has 5% an hour at risk, south's 0.8%. Up next puts
+    // an account at its line behind every account under it.
+    const atLine = claude(75, 50, 10);
+    atLine.windows[0]!.resetsAt = hours(0.25);
+    const under = claude(65, 20, 100);
+    under.windows[0]!.resetsAt = hours(0.5);
+    const decision = spread(
+      { north: atLine, south: under, east: claude(85, 20, 100) },
+      { early: { short: 70, long: 95 } },
+    );
+    expect(decision?.account.id).toBe("south");
+  });
+
+  it("uses a cached or old reading while its weekly reset is still ahead", () => {
+    const cached = claude(0, 50, 10, { cached: true, fetchedAt: hours(-20) });
+    expect(spread({ north: claude(10, 20, 60), south: cached, east: claude(30, 20, 100) })?.account.id).toBe("south");
+  });
+
+  it("leaves the pick to the usual ranking while any account has no weekly reading to score", () => {
+    const passed = claude(40, 50, -1);
+    const fiveHourOnly = usage(40);
+    for (const unknown of [null, passed, fiveHourOnly]) {
+      // The usual ranking is the fork's Up next, which puts south's week (5% an hour) first.
+      const decision = spread({ north: claude(10, 20, 60), south: claude(40, 50, 10), east: unknown });
+      expect(decision?.account.id).toBe("south");
+      expect(decision?.bind?.selectionReason).toBe("headroom");
+    }
+  });
+
+  it("scores the account-wide week, never one model's", () => {
+    const opusRoom = claude(10, 90, 10);
+    opusRoom.windows.push({ id: "seven_day_opus", label: "Weekly · Opus", usedPercent: 0, resetsAt: hours(10) });
+    expect(weeklyRoomScore(opusRoom, 0, NOW)).toBe(0);
+    expect(spread({ north: claude(10, 20, 60), south: opusRoom, east: claude(30, 20, 100) })?.account.id).toBe("north");
+  });
+
+  it("leaves ChatGPT accounts to the near weekly reset rule and the usual ranking", () => {
+    const quiet = account({ id: "codex-quiet", family: "codex" });
+    const busy = account({ id: "codex-busy", family: "codex" });
+    const reading = (fiveHour: number, weekly: number, reset: string): Usage => ({
+      ...usage(fiveHour), windows: codexWindows([fiveHour, "2026-09-23T16:00:00Z"], [weekly, reset]),
+    });
+    // busy's week resets in 46 hours with half of it left: outside the one-day rule, so headroom decides.
+    const decision = chooseAccount(stateWith([quiet, busy]), {
+      ...base, family: "codex", portable: false, balanceNewAgents: true, reason: "create",
+      usageOf: (id) => id === quiet.id ? reading(10, 20, "2026-09-30T10:00:00Z") : reading(40, 50, "2026-09-25T10:00:00Z"),
+    });
+    expect(decision?.bind).toMatchObject({ accountId: quiet.id, selectionReason: "headroom" });
+  });
+
+  it("changes nothing while spreading is off", () => {
+    const decision = spread({ north: claude(10, 20, 60), south: claude(40, 50, 10), east: claude(30, 20, 100) }, { balanceNewAgents: false });
+    expect(decision?.account.id).toBe("north");
+    expect(decision?.bind).toBeNull();
+  });
+
+  it("follows the user's order before the week at risk, which only chooses between accounts with the same number", () => {
+    const readings: Record<string, Usage> = { north: claude(10, 20, 60), south: claude(40, 50, 10), east: claude(30, 20, 100) };
+    const create = { ...base, balanceNewAgents: true, reason: "create" as const, usageOf: (id: string) => readings[id] };
+    // south has the most week at risk, but east comes first in the user's order.
+    expect(chooseAccount(stateWith([north, south, { ...east, priority: 1 }]), create)?.bind).toMatchObject({ accountId: "east", selectionReason: "headroom" });
+    // The fork's Up next already ranks by the week left per hour until its reset (shared/up-next.ts), so the
+    // usual pick is the week most at risk and the week-at-risk pick only confirms it: it says headroom.
+    expect(chooseAccount(stateWith([north, { ...south, priority: 1 }, { ...east, priority: 1 }]), create)?.bind).toMatchObject({ accountId: "south", selectionReason: "headroom" });
+  });
+});
+
 describe("mostAvailable", () => {
   it("breaks ties toward the default account", () => {
     const main = account({ id: "claude-main", kind: "main", home: null });
@@ -358,6 +585,49 @@ describe("mostAvailable", () => {
             ],
           }
         : usage(60);
+    expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe("claude-work");
+  });
+
+  it("follows the user's order before the room left, and keeps the last account for when the others are out", () => {
+    const personal = account({ id: "claude-main", kind: "main", home: null, priority: 3 });
+    const team1 = account({ id: "claude-team1", priority: 1 });
+    const team2 = account({ id: "claude-team2", priority: 2 });
+    const state = stateWith([personal, team1, team2], { defaults: { claude: "claude-team1", codex: null, pi: null } });
+    const room: Record<string, number> = { "claude-main": 0, "claude-team1": 70, "claude-team2": 85 };
+    const usageOf = (id: string) => usage(room[id]!);
+    expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe("claude-team1");
+    // Team 1 at its limit: Team 2 next, though it is past the 5-hour gate and Personal is unused.
+    expect(mostAvailable(state, "claude", usageOf, NOW, new Set(["claude-team1"]))?.id).toBe("claude-team2");
+    expect(mostAvailable(state, "claude", usageOf, NOW, new Set(["claude-team1", "claude-team2"]))?.id).toBe("claude-main");
+  });
+
+  it("puts accounts without a number after the numbered ones", () => {
+    const main = account({ id: "claude-main", kind: "main", home: null });
+    const work = account({ id: "claude-work", priority: 2 });
+    const state = stateWith([main, work], { defaults: { claude: "claude-main", codex: null, pi: null } });
+    expect(mostAvailable(state, "claude", (id) => usage(id === "claude-work" ? 60 : 0), NOW)?.id).toBe("claude-work");
+  });
+
+  it("still skips a numbered account whose window is full", () => {
+    const main = account({ id: "claude-main", kind: "main", home: null, priority: 2 });
+    const work = account({ id: "claude-work", priority: 1 });
+    const state = stateWith([main, work]);
+    expect(mostAvailable(state, "claude", (id) => usage(id === "claude-work" ? 100 : 50), NOW)?.id).toBe("claude-main");
+  });
+
+  it("ranks accounts that are all full by their room alone, not the 5-hour gate, when none has a number", () => {
+    const main = account({ id: "claude-main", kind: "main", home: null });
+    const work = account({ id: "claude-work" });
+    const state = stateWith([main, work], { defaults: { claude: "claude-work", codex: null, pi: null } });
+    const reading = (fiveHour: number, week: number): Usage => ({
+      ...usage(fiveHour),
+      windows: [
+        { id: "five_hour", label: "5-hour", usedPercent: fiveHour, resetsAt: null },
+        { id: "seven_day", label: "Weekly", usedPercent: week, resetsAt: null },
+      ],
+    });
+    // The default is past the 5-hour gate with its week nearly unused; the CLI login's week is full.
+    const usageOf = (id: string) => (id === "claude-work" ? reading(100, 10) : reading(30, 100));
     expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe("claude-work");
   });
 
@@ -505,6 +775,12 @@ describe("threads ZeroSub never routed (Codex)", () => {
       expect(decision?.account.id).toBe("codex-main");
       expect(decision?.bind).toMatchObject({ accountId: "codex-main", source: "thread" });
     }
+  });
+
+  it("belong to the CLI login in a project with its own account", () => {
+    const state = byDefault({ projects: [{ projectId: "p", accountId: work.id, name: null }] });
+    expect(chooseAccount(state, { ...codex, projectId: "p", reason: "resume", usageOf: () => null })?.account.id).toBe("codex-main");
+    expect(chooseAccount(state, { ...codex, projectId: "p", reason: "create", usageOf: () => null })?.account.id).toBe("codex-work");
   });
 
   it("still start new agents on the default", () => {
@@ -1249,5 +1525,82 @@ describe("Claude API-key accounts with paid API fallback", () => {
   it("stay stand-ins by the setting when one choice turns paid fallback off (Claude's Auto mode, for Bedrock)", () => {
     const state = stateWith([out(main), key]);
     expect(chooseAccount(state, { ...base, usageOf: () => null, reason: "resume", current: key.id, paidFallback: false, paidApi: true })?.account.id).toBe(key.id);
+  });
+});
+
+describe("ChatGPT API-key accounts with paid API fallback", () => {
+  const codex = { ...base, family: "codex" as const, portable: false };
+  const cli = account({ id: "codex-main", family: "codex", kind: "main", home: null });
+  const key = account({ id: "codex-key", family: "codex", auth: "api", identity: "api|openai|0123456789abcdef", createdAt: "2026-08-01T00:00:00Z" });
+  const out = (entry: StoredAccount) => ({ ...entry, limitedUntil: "2026-09-23T15:00:00Z", limitKind: "window" as const });
+
+  it("stand in only with the setting on, and only once no ChatGPT subscription can", () => {
+    expect(isPaidStandIn(key, false)).toBe(false);
+    expect(isPaidStandIn(key, true)).toBe(true);
+    expect(isLastResort(key)).toBe(false);
+    expect(mostAvailable(stateWith([out(cli), key]), "codex", () => null, NOW, new Set(), null, false)).toBeUndefined();
+    expect(mostAvailable(stateWith([out(cli), key]), "codex", () => null, NOW, new Set(), null, true)?.id).toBe(key.id);
+    const other = account({ id: "codex-work", family: "codex" });
+    expect(mostAvailable(stateWith([out(cli), key, other]), "codex", () => null, NOW, new Set(), null, true)?.id).toBe(other.id);
+    // A new agent whose default is out lands on the key, pinned there as its thread, as on Azure.
+    const state = stateWith([out(cli), key]);
+    expect(chooseAccount(state, { ...codex, usageOf: () => null, reason: "create" })?.account.id).toBe(cli.id);
+    const decision = chooseAccount(state, { ...codex, usageOf: () => null, reason: "create", paidFallback: true });
+    expect(decision?.account.id).toBe(key.id);
+    expect(decision?.bind).toMatchObject({ accountId: key.id, source: "thread" });
+  });
+
+  it("count only when saved as a key on OpenAI's API, never an Anthropic identity on a ChatGPT account", () => {
+    expect(isPaidStandIn({ ...key, identity: null }, true)).toBe(false);
+    expect(isPaidStandIn({ ...key, identity: "api|anthropic|0123456789abcdef" }, true)).toBe(false);
+    // And an OpenAI identity doesn't make a Claude key one.
+    expect(isPaidStandIn({ ...key, family: "claude" }, true)).toBe(false);
+  });
+});
+
+
+describe("Codex routing with account model catalogs", () => {
+  const main = account({ id: "codex-main", family: "codex", kind: "main", home: null, quotaCeilings: { five_hour: 31 } });
+  const go = account({ id: "codex-go", family: "codex" });
+  const catalogs = new Map([
+    [main.id, new Set(["gpt-6.2-sol", "gpt-6-luna"])],
+    [go.id, new Set(["gpt-6-luna"])],
+  ]);
+  const input = {
+    agentId: "new", family: "codex" as const, reason: "create" as const, now: NOW,
+    autoSwitch: true, balanceNewAgents: true, portable: false, model: "gpt-6.2-sol",
+    usageOf: (id: string) => usage(id === main.id ? 50 : 0),
+  };
+
+  it("rejects Sol at the ceiling but can still route Luna to Go", () => {
+    const state = stateWith([main, go]);
+    expect(chooseAccount(state, input)?.account.id).toBe(go.id);
+    expect(() => chooseCodexAccount(state, input, catalogs))
+      .toThrow('Codex model "gpt-6.2-sol" is unavailable on "codex-go"');
+    expect(chooseCodexAccount(state, { ...input, model: "gpt-6-luna" }, catalogs)?.account.id).toBe(go.id);
+  });
+
+  it("chooses a compatible account with room but respects an explicit account pick", () => {
+    const state = stateWith([main, go]);
+    const belowCeiling = { ...input, usageOf: (id: string) => usage(id === main.id ? 20 : 0) };
+    expect(chooseAccount(state, belowCeiling)?.account.id).toBe(go.id);
+    expect(chooseCodexAccount(state, belowCeiling, catalogs)?.account.id).toBe(main.id);
+    expect(() => chooseCodexAccount(state, { ...belowCeiling, requested: go.id }, catalogs)).toThrow("unavailable");
+  });
+
+  it("never moves an agent onto an account set aside for another project to find its model", () => {
+    const work = account({ id: "codex-work", family: "codex" });
+    const state = stateWith([go, work], { projects: [{ projectId: "x", accountId: work.id, name: null }] });
+    const books = new Map([[go.id, new Set(["gpt-6-luna"])], [work.id, new Set(["gpt-6.2-sol", "gpt-6-luna"])]]);
+    const solo = { ...input, balanceNewAgents: false, usageOf: () => usage(0) };
+    expect(() => chooseCodexAccount(state, { ...solo, projectId: "y" }, books)).toThrow("unavailable");
+    expect(() => chooseCodexAccount(state, solo, books)).toThrow("unavailable");
+    expect(chooseCodexAccount(state, { ...solo, projectId: "x" }, books)?.account.id).toBe(work.id);
+  });
+
+  it("keeps the existing route if the catalog or requested model is unknown", () => {
+    const state = stateWith([main, go]);
+    expect(chooseCodexAccount(state, input, new Map())?.account.id).toBe(go.id);
+    expect(chooseCodexAccount(state, { ...input, model: null }, catalogs)?.account.id).toBe(go.id);
   });
 });

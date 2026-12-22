@@ -3267,6 +3267,98 @@ describe("forking to the other provider", () => {
   });
 });
 
+describe("moving accounts to a position", () => {
+  it("accepts a drag when the signed-out Antigravity CLI login is hidden", async () => {
+    const { service, store } = await setUp(
+      { accounts: [
+        { ...account("cli", "CLI", "main"), family: "antigravity", signedIn: false },
+        { ...account("a", "A", "managed"), family: "antigravity" },
+        { ...account("b", "B", "managed"), family: "antigravity" },
+      ] as never },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "" }),
+    );
+    await service.reorderAccounts("antigravity", [{ id: "a", priority: null }, { id: "b", priority: null }], ["b", "a"]);
+    expect((await store.read()).accounts.map((entry) => entry.priority)).toEqual([undefined, 2, 1]);
+  });
+
+  it("sets an order without numbering the hidden, signed-out Antigravity CLI login", async () => {
+    const { service, store } = await setUp(
+      { accounts: [
+        { ...account("cli", "Antigravity (CLI login)", "main"), family: "antigravity", signedIn: false },
+        { ...account("bob", "bob@example.com", "managed"), family: "antigravity" },
+        { ...account("work", "work@example.com", "managed"), family: "antigravity" },
+      ] as never },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "" }),
+    );
+    const ranks = async () => (await store.read()).accounts.map((entry) => entry.priority);
+    // The cards show bob, then work: Order 2 keeps bob ahead of it.
+    await service.setPriority("work", 2);
+    expect(await ranks()).toEqual([undefined, 1, 2]);
+    // Once it's the account being moved, the login takes its place like any other.
+    await service.setPriority("cli", 1);
+    expect(await ranks()).toEqual([1, 2, 3]);
+  });
+
+  it("writes a drag atomically and rejects a stale undo or foreign account", async () => {
+    const { service, store } = await setUp(
+      { accounts: [
+        { ...account(MAIN, "A", "main"), priority: 1 },
+        { ...account("b", "B", "managed"), disabled: true },
+        account("c", "C", "managed"),
+        { ...account("other", "Other", "managed"), family: "codex", priority: 1 },
+        { ...account("api", "API", "managed"), auth: "api" },
+      ] as never },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "" }),
+    );
+    const before = [{ id: MAIN, priority: 1 }, { id: "b", priority: null }, { id: "c", priority: null }];
+    const ranks = async () => (await store.read()).accounts.map((entry) => entry.priority);
+    for (const ids of [["other"], ["api"], ["b", "b"]]) {
+      await expect(service.reorderAccounts("claude", before, ids)).rejects.toThrow("Invalid account order");
+    }
+    await service.reorderAccounts("claude", before, ["c", MAIN, "b"]);
+    expect(await ranks()).toEqual([2, 3, 1, 1, undefined]);
+    const after = [{ id: "c", priority: 1 }, { id: MAIN, priority: 2 }, { id: "b", priority: 3 }];
+    await service.reorderAccounts("claude", after, [MAIN]);
+    expect(await ranks()).toEqual([1, undefined, undefined, 1, undefined]);
+    await service.setPriority("b", 1);
+    await expect(service.reorderAccounts("claude", before, ["c", MAIN, "b"])).rejects.toThrow("accounts changed");
+    expect(await ranks()).toEqual([2, 1, undefined, 1, undefined]);
+  });
+
+  it("repairs duplicate numbers, shifts occupied positions and closes gaps within one provider", async () => {
+    const { service, store } = await setUp(
+      { accounts: [
+        { ...account(MAIN, "Personal", "main"), disabled: true, priority: 3 },
+        { ...account("one", "Team 1", "managed"), priority: 1 },
+        { ...account("two", "Team 2", "managed"), priority: 4 },
+        { ...account("three", "Team 3", "managed"), priority: 4 },
+        { ...account("other", "Other", "managed"), family: "codex", priority: 1 },
+      ] as never },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "" }),
+    );
+    const ranks = async () => (await store.read()).accounts.map((entry) => entry.priority);
+    await service.setPriority(MAIN, 4);
+    expect(await ranks()).toEqual([4, 1, 2, 3, 1]);
+    await service.setPriority("three", 1);
+    expect(await ranks()).toEqual([4, 2, 3, 1, 1]);
+    await service.setPriority("one", null);
+    expect(await ranks()).toEqual([3, undefined, 2, 1, 1]);
+    await expect(service.setPriority("two", 5)).rejects.toThrow("position");
+    expect(await ranks()).toEqual([3, undefined, 2, 1, 1]);
+  });
+
+  it("fills only the requested prefix and serializes simultaneous moves", async () => {
+    const { service, store } = await setUp(
+      { accounts: [account(MAIN, "A", "main"), account("b", "B", "managed"), account("c", "C", "managed")] as never },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "" }),
+    );
+    await service.setPriority("c", 2);
+    expect((await store.read()).accounts.map((entry) => entry.priority)).toEqual([1, undefined, 2]);
+    await Promise.all([service.setPriority("b", 1), service.setPriority("c", 1)]);
+    expect((await store.read()).accounts.map((entry) => entry.priority)).toEqual([3, 2, 1]);
+  });
+});
+
 describe("disabling an account", () => {
   it("moves its agents off and back, and won't disable the last usable account", async () => {
     const { service, store, reopened } = await setUp(
@@ -3893,6 +3985,29 @@ describe("changing the default account", () => {
     it("moves nothing when the other account would pass the gate too", async () => {
       const { reopened } = await setUpBusy("fix-build", ago(120), { personal: 75 });
       expect(reopened).toEqual([]);
+    });
+
+    describe("with accounts in the user's order", () => {
+      const TEAM1 = "claude-team1";
+      const TEAM2 = "claude-team2";
+
+      // At 50% Team 1 is under the gate, and would pass it with the agent.
+      it.each([
+        [85, TEAM2],
+        [50, TEAM2],
+        [30, TEAM1],
+      ])("moves an agent to the first number that can take it (Team 1 at %i%%)", async (percent, to) => {
+        const { store, reopened } = await setUpBusy("fix-build", ago(120), {
+          accounts: [
+            { ...account(MAIN, "work", "main"), priority: 3 },
+            { ...account(TEAM1, "team1", "managed"), priority: 1 },
+            { ...account(TEAM2, "team2", "managed"), priority: 2 },
+          ] as unknown as StoredAccount[],
+          usedBy: { [TEAM1]: percent, [TEAM2]: 10 },
+        });
+        expect(reopened).toEqual(["fix-build"]);
+        expect((await store.read()).bindings["fix-build"]).toMatchObject({ accountId: to, source: "auto" });
+      });
     });
   });
 
@@ -5235,7 +5350,7 @@ describe("answering before Paseo gives up", () => {
     const answer = service.remove(paseo as never, HELLO);
     await reloading;
     await vi.advanceTimersByTimeAsync(20_000);
-    expect(await answer).toEqual({ affected: 1, moves: { reopened: [], deferred: [], failed: [], pending: [AGENT], continuedIn: null } });
+    expect(await answer).toEqual({ affected: 1, moves: { reopened: [], deferred: [], failed: [], pending: [AGENT], continuedIn: null }, archived: 0 });
 
     release();
     await vi.waitFor(async () => expect((await store.read()).sessions[AGENT]?.accountId).toBe(MAIN));
@@ -5528,6 +5643,11 @@ describe("the account button's reason row", () => {
     });
     expect(await route()).toMatchObject({ accountId: HELLO, selectionReason: "weekly_reset" });
 
+    await store.update((draft) => {
+      draft.bindings[AGENT]!.selectionReason = "weekly_room";
+    });
+    expect(await route()).toMatchObject({ accountId: HELLO, selectionReason: "weekly_room" });
+
     // Moved off it for now, so the account the menu shows wasn't picked for its reset.
     await store.update((draft) => {
       draft.accounts.find((entry) => entry.id === HELLO)!.limitedUntil = inFuture();
@@ -5596,6 +5716,56 @@ describe("pending placements", () => {
     expect((await service.view(paseo as never)).pacedNext?.claude).toBe(placed === MAIN ? HELLO : MAIN);
   });
 
+  it("view names the account a new agent moves to off a numbered account at its switch line", async () => {
+    const { service, paseo } = await setUp(
+      {
+        accounts: [{ ...account(MAIN, "work", "main"), priority: 1 }, account(HELLO, "personal", "managed")] as never,
+        defaults: { claude: MAIN, codex: null, pi: null },
+      },
+      () => {
+        throw new Error("unused");
+      },
+    );
+    service.setPreferences(preferences.schema.parse({ balanceNewAgents: true, autoSwitch: true }));
+    const at = (usedPercent: number) => ({
+      fetchedAt: new Date().toISOString(),
+      windows: [{ id: "five_hour", label: "5-hour", usedPercent, resetsAt: new Date(Date.now() + 2 * 60 * 60_000).toISOString(), minutes: 300 }],
+      error: null, cached: false, resets: null, credits: null,
+    });
+    const usage = (service as unknown as { usage: Map<string, unknown> }).usage;
+    usage.set(MAIN, at(82));
+    usage.set(HELLO, at(10));
+    expect((await service.view(paseo as never)).pacedNext?.claude).toBe(HELLO);
+  });
+
+  // A new agent of another project finds no shared account with room, so it stays on the one spreading picked.
+  it.each([
+    { shared: "both at their line", work: 85, personal: 82, priority: undefined, stays: HELLO },
+    { shared: "a numbered one at its line, the other without room to spare", work: 82, personal: 75, priority: 1, stays: MAIN },
+  ])("view names the shared account new agents stay on, not a project's with room ($shared)", async ({ work, personal, priority, stays }) => {
+    const { service, paseo } = await setUp(
+      {
+        accounts: [{ ...account(MAIN, "work", "main"), priority }, account(HELLO, "personal", "managed"), account("claude-kept", "kept", "managed")] as never,
+        defaults: { claude: MAIN, codex: null, pi: null },
+        projects: [{ projectId: "p1", accountId: "claude-kept", name: null }],
+      },
+      () => {
+        throw new Error("unused");
+      },
+    );
+    service.setPreferences(preferences.schema.parse({ balanceNewAgents: true, autoSwitch: true }));
+    const at = (usedPercent: number) => ({
+      fetchedAt: new Date().toISOString(),
+      windows: [{ id: "five_hour", label: "5-hour", usedPercent, resetsAt: new Date(Date.now() + 2 * 60 * 60_000).toISOString(), minutes: 300 }],
+      error: null, cached: false, resets: null, credits: null,
+    });
+    const usage = (service as unknown as { usage: Map<string, unknown> }).usage;
+    usage.set(MAIN, at(work));
+    usage.set(HELLO, at(personal));
+    usage.set("claude-kept", at(10));
+    expect((await service.view(paseo as never)).pacedNext?.claude).toBe(stays);
+  });
+
   it("logs pace scores for a balanced new agent", async () => {
     const { service, paseo } = await setUp(
       {
@@ -5614,7 +5784,7 @@ describe("pending placements", () => {
         { paseo } as never,
       );
       expect(logged.mock.calls.map((call) => String(call[0]))).toContainEqual(
-        expect.stringMatching(/\[ZeroSub\] placed agent-new on .*5h .* wk .* score .* gated (yes|no) pending \d+ seen 5h/),
+        expect.stringMatching(/\[ZeroSub\] placed agent-new on .*5h .* wk .* score .* gated (yes|no) pending \d+ seen 5h \S+ week room /),
       );
     } finally {
       logged.mockRestore();

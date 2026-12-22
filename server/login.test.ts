@@ -99,7 +99,7 @@ describe("signing back in with another login", () => {
   it("reports a different login, not a Codex member, for a provider without emails", async () => {
     const { view, state } = await login(null, "codex-existing", null, "opencode");
     expect(view.step).toBe("failed");
-    expect(view.message).toBe('You signed in as a different account, but this is first. Sign in as first, or use Add account for the other one.');
+    expect(view.message).toBe("Couldn't verify that this sign-in belongs to first. Sign in using the original OpenCode Go account, or use Add account for a different login.");
     expect(state.accounts.find((a) => a.id === "codex-existing")?.identity).toBe("opencode|old-key");
   });
 });

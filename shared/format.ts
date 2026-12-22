@@ -310,13 +310,14 @@ export function canStandIn(account: Pick<AccountView, "status" | "auth" | "famil
 
 /**
  * One "Use paid API accounts when every subscription is out" lets stand in, as the server's
- * `isPaidStandIn` with it on: an Azure OpenAI or AWS Bedrock account, or a Claude account on an API
- * key or token that goes to Anthropic's own API. A Claude key whose settings couldn't be read counts
- * as going elsewhere.
+ * `isPaidStandIn` with it on: an Azure OpenAI or AWS Bedrock account, a Claude account on an API
+ * key or token that goes to Anthropic's own API, or a ChatGPT account on an OpenAI API key. A key
+ * whose settings couldn't be read counts as going elsewhere.
  */
 export function paidStandIn(account: Pick<AccountView, "family" | "auth" | "azure" | "bedrock" | "api">): boolean {
   if (account.azure || account.bedrock) return true;
-  return account.family === "claude" && account.auth === "api" && account.api !== null && onAnthropicApi(account.api.baseUrl);
+  if (account.auth !== "api" || account.api === null) return false;
+  return account.family === "codex" || (account.family === "claude" && onAnthropicApi(account.api.baseUrl));
 }
 
 /** The note over state the daemon stopped answering for: "Showing data from 3m ago · couldn't refresh: …". */
@@ -365,4 +366,14 @@ export function paceVerdict(pace: PaceView, next: boolean): string {
     return "Using week fast";
   }
   return "Room to spare";
+}
+
+/** Beside an agent's account in its list, when the agent started there because the account's weekly reset was near. */
+export const WEEKLY_RESET_NOTE = "Weekly reset was near";
+/** Beside an agent's account in its list, when the agent started there because more of its week would reset unused. */
+export const WEEKLY_ROOM_NOTE = "Week would reset unused";
+
+/** Why the agent started on its account, in the few words its list and its account button's menu say. */
+export function selectionNote(reason: AgentRoute["selectionReason"]): string | undefined {
+  return reason === "weekly_reset" ? WEEKLY_RESET_NOTE : reason === "weekly_room" ? WEEKLY_ROOM_NOTE : undefined;
 }

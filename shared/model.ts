@@ -124,9 +124,11 @@ export const OPTIONAL: Record<Family, boolean> = {
   antigravity: true,
 };
 
-/** The families the Accounts screen shows, given the accounts there are (the CLI logins registered included). */
-export function shownFamilies(accounts: readonly { family: Family }[]): Family[] {
-  return FAMILIES.filter((family) => !OPTIONAL[family] || accounts.some((account) => account.family === family));
+/** The families the Accounts screen shows. Antigravity can be set up without a CLI login. */
+export function shownFamilies(accounts: readonly { family: Family }[], antigravityAvailable = false): Family[] {
+  return FAMILIES.filter((family) =>
+    !OPTIONAL[family] || (family === "antigravity" && antigravityAvailable) || accounts.some((account) => account.family === family),
+  );
 }
 
 /**
@@ -273,10 +275,11 @@ export const CODEX_API_KEY_PLAN = "API key";
 /**
  * A ChatGPT (Codex) login signed in with an OpenAI API key rather than a ChatGPT plan, as Codex's own
  * CLI login can be. It's billed per use, though nothing marks it as an `api` account, so ZeroSub never
- * moves work onto it by itself, with paid API fallback or without; it's used only when chosen.
+ * moves work onto it by itself, with paid API fallback or without; it's used only when chosen. An
+ * added OpenAI API-key account reads as the same plan but is an `api` account, so it isn't one of these.
  */
-export function onCodexApiKey(account: { family: Family; plan: string | null }): boolean {
-  return account.family === "codex" && account.plan === CODEX_API_KEY_PLAN;
+export function onCodexApiKey(account: { family: Family; plan: string | null; auth: AuthKind }): boolean {
+  return account.family === "codex" && account.auth !== "api" && account.plan === CODEX_API_KEY_PLAN;
 }
 
 export const ApiKeyKindSchema = z.enum([
@@ -300,6 +303,9 @@ export type TrafficSwitches = z.infer<typeof TrafficSwitchesSchema>;
 
 /** Anthropic's own API, where a Claude API key goes when its base URL is left empty. */
 export const ANTHROPIC_API = "https://api.anthropic.com";
+
+/** How a ChatGPT (Codex) API-key account's identity starts: `api|openai|<hash>`. Its key always goes to OpenAI's API. */
+export const OPENAI_API_IDENTITY = "api|openai";
 
 /**
  * Whether a Claude API key with this base URL goes to Anthropic's own API: no base URL, or
@@ -509,6 +515,8 @@ export type PaceView = z.infer<typeof PaceViewSchema>;
 export const AccountViewSchema = z.object({
   ceilingHit: z.boolean().optional(),
   quotaCeilings: z.record(z.string(), z.number().int().min(1).max(99)).optional(),
+  /** The user's order among the family's accounts (see the server's `StoredAccount.priority`). Missing when unset. */
+  priority: z.number().int().min(1).max(9).optional(),
   codexFastUntil: z.iso.date().optional(),
   id: z.string(),
   family: FamilySchema,
@@ -533,6 +541,13 @@ export const AccountViewSchema = z.object({
   home: z.string().nullable(),
   /** Paseo projects whose agents use this account. */
   projects: z.array(z.object({ projectId: z.string(), name: z.string().nullable() })).default([]),
+  /**
+   * A Claude account's homes in the config folders of Claude providers ZeroSub routes that have one
+   * of their own (`routeClaudeConfigDirs`, Linux only): `folder` is the provider's `CLAUDE_CONFIG_DIR`.
+   * A subscription account signs in in each once (`zerosub.login.start` with `scope`); until then
+   * those providers' agents don't use it. Missing for other accounts and from older servers.
+   */
+  scopeHomes: z.array(z.object({ folder: z.string(), signedIn: z.boolean() })).optional(),
   auth: AuthKindSchema.default("subscription"),
   /** An added Pi account's key (reduced to a hint) and base URL, and Pi's own login's while it keeps an Anthropic key. */
   api: ApiSummarySchema.nullable().default(null),
@@ -613,8 +628,11 @@ export const AgentRouteSchema = z.object({
    * provider limit there doesn't move it. Absent from servers that don't support the option.
    */
   allowLimited: z.boolean().optional(),
-  /** The agent started on this account because its weekly reset was near, and is still on it. */
-  selectionReason: z.literal("weekly_reset").optional(),
+  /**
+   * Why the agent started on this account, while it's still on it: `weekly_reset`, its weekly reset
+   * was near; `weekly_room`, more of its week would reset unused than any other account's.
+   */
+  selectionReason: z.enum(["weekly_reset", "weekly_room"]).optional(),
   /**
    * Whether the Account control can show in this agent's composer: its metadata holds its ID (see
    * `AGENT_METADATA_KEY`), or is being given it. False for an agent from before the control that
@@ -649,6 +667,8 @@ export const LoginViewSchema = z.object({
   method: LoginMethodSchema,
   /** Set once the account exists (immediately when signing an existing account back in). */
   accountId: z.string().nullable(),
+  /** Signing a Claude account in for this config folder of a provider's own (see `AccountView.scopeHomes`). */
+  scope: z.string().optional(),
   step: LoginStepSchema,
   /** Link that completes by itself (browser callback) or the device-code page. */
   url: z.string().nullable(),
@@ -692,6 +712,8 @@ export const StateViewSchema = z.object({
   logins: z.array(LoginViewSchema),
   /** Paseo provider IDs (including custom profiles) that route through each family. */
   providers: z.record(z.string(), FamilySchema),
+  /** Antigravity is installed and can add accounts, even before a CLI login exists. */
+  antigravityAvailable: z.boolean().optional(),
   /** Live sessions can be reopened on another account without waiting for the next session start. */
   canReopen: z.boolean(),
   /**
@@ -699,6 +721,8 @@ export const StateViewSchema = z.object({
    * and daemons started over SSH, where only the code sign-in works.
    */
   browserSignIn: z.boolean().default(true),
+  /** Claude providers with a config folder of their own can be routed here (`routeClaudeConfigDirs`): Linux only. */
+  claudeConfigDirs: z.boolean().optional(),
   /** Directory with a `claude-<account>.sh` script per added Claude account, to put on `PATH`. */
   launchers: z.string().nullable().default(null),
   /** Directory with a `pi-<account>.sh` script per added Pi account, to put on `PATH`. */
