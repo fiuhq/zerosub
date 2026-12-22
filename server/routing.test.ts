@@ -1588,6 +1588,16 @@ describe("Codex routing with account model catalogs", () => {
     expect(() => chooseCodexAccount(state, { ...belowCeiling, requested: go.id }, catalogs)).toThrow("unavailable");
   });
 
+  it("never moves an agent onto an account set aside for another project to find its model", () => {
+    const work = account({ id: "codex-work", family: "codex" });
+    const state = stateWith([go, work], { projects: [{ projectId: "x", accountId: work.id, name: null }] });
+    const books = new Map([[go.id, new Set(["gpt-6-luna"])], [work.id, new Set(["gpt-6.2-sol", "gpt-6-luna"])]]);
+    const solo = { ...input, balanceNewAgents: false, usageOf: () => usage(0) };
+    expect(() => chooseCodexAccount(state, { ...solo, projectId: "y" }, books)).toThrow("unavailable");
+    expect(() => chooseCodexAccount(state, solo, books)).toThrow("unavailable");
+    expect(chooseCodexAccount(state, { ...solo, projectId: "x" }, books)?.account.id).toBe(work.id);
+  });
+
   it("keeps the existing route if the catalog or requested model is unknown", () => {
     const state = stateWith([main, go]);
     expect(chooseCodexAccount(state, input, new Map())?.account.id).toBe(go.id);

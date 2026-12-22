@@ -817,7 +817,10 @@ export function chooseCodexAccount(
   if (route.bind?.source === "user" || state.bindings[input.agentId]?.accountId === route.account.id) {
     throw new CodexModelUnavailable(model, route.account.label);
   }
-  const accounts = state.accounts.filter((account) => catalogs.get(account.id)?.has(model));
+  // Project rules hold here too: an account set aside for another project (any project's, when the agent's own
+  // is unknown, as balancing reads it) is no alternate, so the agent gets the refusal instead of landing there.
+  const setAside = input.projectId ? reservedElsewhere(state, input.projectId) : new Set(state.projects.map((rule) => rule.accountId));
+  const accounts = state.accounts.filter((account) => catalogs.get(account.id)?.has(model) && !setAside.has(account.id));
   const alternate = chooseAccount({ ...state, accounts }, input);
   if (alternate && canStandIn(alternate.account, input.now, model, input.usageOf(alternate.account.id))) {
     return alternate;
