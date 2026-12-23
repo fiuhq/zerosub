@@ -319,6 +319,43 @@ describe("the service with Muse", () => {
     } as never;
   }
 
+  it("warns once about META_API_KEY when an added Muse account is on the Accounts screen", async () => {
+    await fakeMuse();
+    await mainFolders();
+    const store = new StateStore(join(root, "paseo", "zerosub", "state.json"));
+    await store.update((draft) => {
+      draft.accounts.push({
+        id: "muse-a",
+        family: "muse",
+        label: "muse-a",
+        autoLabel: false,
+        kind: "managed",
+        auth: "subscription",
+        home: join(root, "paseo", "zerosub", "homes", "muse-a"),
+        email: null,
+        plan: null,
+        organization: null,
+        identity: "muse-a",
+        signedIn: true,
+        disabled: false,
+        limitedUntil: null,
+        limitKind: null,
+        limitedAt: null,
+        modelLimits: {},
+        createdAt: new Date().toISOString(),
+      });
+    });
+    const service = new Service({ claude: missingAdapter("claude"), codex: missingAdapter("codex"), muse: new MuseAdapter("linux") }, store);
+    try {
+      await service.start();
+      process.env.META_API_KEY = "key_daemon";
+      const warnings = (await service.view(paseoWith())).warnings;
+      expect(warnings.filter((warning) => warning.includes("META_API_KEY"))).toHaveLength(1);
+    } finally {
+      await service.stop();
+    }
+  });
+
   it.skipIf(process.platform !== "linux")("adds a second Muse account, and opens new agents on the account picked for them", async () => {
     await fakeMuse();
     await mainFolders();

@@ -56,8 +56,9 @@ export const OPENCODE_PROVIDER = "opencode";
 export const OPENCODE_LABEL = "OpenCode";
 /**
  * Whether a conversation can move to another account of its provider in place. ChatGPT encrypts its
- * reasoning per account, so a Codex thread with history carries on in a new agent instead; a Grok,
- * Cursor, Antigravity or Muse one stays on its account (see `HAND_OFF`).
+ * reasoning per account, so a Codex thread with history carries on in a new agent instead. An Antigravity
+ * conversation is copied to the other account, or carries on in a new agent; a Grok, Cursor or Muse one
+ * stays on its account (see `HAND_OFF`).
  */
 export const FAMILY_PORTABLE: Record<Family, boolean> = {
   claude: true,

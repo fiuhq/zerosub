@@ -276,12 +276,9 @@ export class MuseAdapter implements FamilyAdapter {
   detectLimit = detectMuseLimit;
   detectSignOut = detectMuseSignOut;
 
-  /** A `META_API_KEY` in the daemon's environment replaces the CLI login; added accounts get it blanked. */
-  environmentWarning(env: NodeJS.ProcessEnv): string | null {
-    const key = MUSE_OVERRIDING_AUTH.find((name) => env[name]);
-    return key
-      ? `The daemon's environment sets ${key}. Agents on your CLI login use it; agents on added accounts use their own sign-in.`
-      : null;
+  /** The service warns about a key in the daemon's environment once Muse is on the Accounts screen. */
+  environmentWarning(): string | null {
+    return null;
   }
 }
 
