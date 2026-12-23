@@ -303,7 +303,7 @@ export const removeAccount = defineRpc({
 
 /**
  * The conversations that keep an account from being removed: started ones of a provider whose
- * conversations can't move to another account (ChatGPT, Grok, Cursor, Antigravity) that run on it.
+ * conversations removing the account doesn't move (ChatGPT, Grok, Cursor, Antigravity, Muse) that run on it.
  */
 export const heldConversations = defineRpc({
   name: "zerosub.accounts.held_conversations",
@@ -416,7 +416,7 @@ export const MoveBeforeLimitReasonSchema = z.enum([
   "auto_switch_off",
   /** The agent is closed, archived or gone. */
   "not_open",
-  /** The agent's conversation can't change accounts in place (Codex, Grok, Cursor, Antigravity). */
+  /** This RPC doesn't move the agent's provider (Codex, Grok, Cursor, Antigravity, Muse). */
   "unsupported_provider",
   /** The account is missing, of another provider, an API key or paid stand-in, or can't take the agent now. */
   "ineligible_target",
