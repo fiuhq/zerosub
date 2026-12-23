@@ -415,6 +415,27 @@ describe("the service with Muse", () => {
     }
   });
 
+  it("adds the subscription the CLI login already uses, and pauses the CLI login's entry", async () => {
+    await fakeMuse();
+    const { muse } = await mainFolders();
+    await writeFile(join(muse, "auth.json"), authJson("second@example.com"));
+    const store = new StateStore(join(root, "paseo", "zerosub", "state.json"));
+    const service = new Service({ claude: missingAdapter("claude"), codex: missingAdapter("codex"), muse: new MuseAdapter("linux") }, store);
+    try {
+      await service.start();
+      expect(findAccount(await store.read(), "muse-main")).toMatchObject({ signedIn: true, email: "second@example.com", disabled: false });
+
+      const login = await service.startLogin("muse", "code");
+      await expect.poll(async () => (await service.view(paseoWith())).logins.find((each) => each.id === login.id)?.step, { timeout: 5_000 }).toMatch(/^(done|failed)$/);
+      const state = await store.read();
+      const added = state.accounts.find((account) => account.family === "muse" && account.kind === "managed");
+      expect(added).toMatchObject({ signedIn: true, email: "second@example.com", disabled: false });
+      expect(findAccount(state, "muse-main")).toMatchObject({ disabled: true, pausedFor: added!.id });
+    } finally {
+      await service.stop();
+    }
+  });
+
   it.skipIf(process.platform !== "linux")("leaves Muse out while Paseo's muse provider is disabled, though `muse` is on PATH", async () => {
     const calls = await fakeMuse();
     await mainFolders();
