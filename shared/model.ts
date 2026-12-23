@@ -2,10 +2,10 @@ import { z } from "zod";
 
 /**
  * The provider families this plugin manages, one adapter each: the subscription CLIs (Grok Build's,
- * Cursor's and Antigravity's included), and Pi, whose added accounts are Anthropic API keys. Custom provider
+ * Cursor's, Antigravity's and Muse Code's included), and Pi, whose added accounts are Anthropic API keys. Custom provider
  * profiles map onto one of them. Adding a family means a value here, a row in each table below, and its adapter.
  */
-export const FamilySchema = z.enum(["claude", "codex", "kimi", "copilot", "opencode", "pi", "grok", "cursor", "antigravity"]);
+export const FamilySchema = z.enum(["claude", "codex", "kimi", "copilot", "opencode", "pi", "grok", "cursor", "antigravity", "muse"]);
 export type Family = z.infer<typeof FamilySchema>;
 export const FAMILIES: readonly Family[] = FamilySchema.options;
 
@@ -20,6 +20,7 @@ export const FAMILY_LABEL: Record<Family, string> = {
   grok: "Grok",
   cursor: "Cursor",
   antigravity: "Antigravity",
+  muse: "Muse",
 };
 
 /** Section headings on the Accounts screen. */
@@ -33,6 +34,7 @@ export const FAMILY_HEADING: Record<Family, string> = {
   grok: "Grok",
   cursor: "Cursor",
   antigravity: "Antigravity",
+  muse: "Muse Code",
 };
 
 /** The CLI that signs in and runs the agents. */
@@ -46,6 +48,7 @@ export const FAMILY_CLI: Record<Family, string> = {
   grok: "Grok",
   cursor: "Cursor",
   antigravity: "Antigravity",
+  muse: "Muse Code",
 };
 
 /** Paseo's OpenCode harness provider. It runs on the host itself, so a fork to it uses no account. */
@@ -53,8 +56,9 @@ export const OPENCODE_PROVIDER = "opencode";
 export const OPENCODE_LABEL = "OpenCode";
 /**
  * Whether a conversation can move to another account of its provider in place. ChatGPT encrypts its
- * reasoning per account, so a Codex thread with history carries on in a new agent instead; a Grok,
- * Cursor or Antigravity one stays on its account (see `HAND_OFF`).
+ * reasoning per account, so a Codex thread with history carries on in a new agent instead. An Antigravity
+ * conversation is copied to the other account, or carries on in a new agent; a Grok, Cursor or Muse one
+ * stays on its account (see `HAND_OFF`).
  */
 export const FAMILY_PORTABLE: Record<Family, boolean> = {
   claude: true,
@@ -66,6 +70,7 @@ export const FAMILY_PORTABLE: Record<Family, boolean> = {
   grok: false,
   cursor: false,
   antigravity: false,
+  muse: false,
 };
 
 /**
@@ -86,13 +91,14 @@ export const FAMILY_SIGN_IN: Record<Family, "paste" | "switchable" | "device" | 
   grok: "switchable",
   cursor: "link",
   antigravity: "paste",
+  muse: "link",
 };
 
 /**
  * Providers a stopped chat can carry on with when every account of its own is out, most preferred
  * first. The first that is installed and has a usable account takes over in a new agent. Pi isn't
  * one: its added accounts are billed per use and never take work over by themselves. Nor are Grok,
- * Cursor and Antigravity, whose chats don't fork to another provider.
+ * Cursor, Antigravity and Muse, whose chats don't fork to another provider.
  */
 export const FALLBACK_ORDER: readonly Family[] = ["claude", "codex", "kimi", "copilot", "opencode"];
 
@@ -102,14 +108,14 @@ export function familyPhrase(families: readonly Family[] = FALLBACK_ORDER, joine
   return labels.length <= 1 ? (labels[0] ?? "") : `${labels.slice(0, -1).join(", ")} ${joiner} ${labels.at(-1)}`;
 }
 
-/** The providers a `from` agent can carry on with, most preferred first; none for Pi, Grok, Cursor or Antigravity. */
+/** The providers a `from` agent can carry on with, most preferred first; none for Pi, Grok, Cursor, Antigravity or Muse. */
 export function fallbackFamilies(from: Family): Family[] {
   return FALLBACK_ORDER.includes(from) ? FALLBACK_ORDER.filter((family) => family !== from) : [];
 }
 
 /**
  * Families not every Paseo user runs: one shows once its CLI login is registered (its CLI is there,
- * and for Grok and Cursor a Paseo provider runs it) or an account of it was added, and its CLI is only
+ * and for Grok, Cursor and Muse a Paseo provider runs it) or an account of it was added, and its CLI is only
  * missed once an account of it was added.
  */
 export const OPTIONAL: Record<Family, boolean> = {
@@ -122,6 +128,7 @@ export const OPTIONAL: Record<Family, boolean> = {
   grok: true,
   cursor: true,
   antigravity: true,
+  muse: true,
 };
 
 /** The families the Accounts screen shows. Antigravity can be set up without a CLI login. */
@@ -133,7 +140,7 @@ export function shownFamilies(accounts: readonly { family: Family }[], antigravi
 
 /**
  * For a provider whose conversations can't change accounts in place: one with history carries on in a
- * new agent on the account picked for it (Codex's). False for Grok, Cursor and Antigravity, which stay on their
+ * new agent on the account picked for it (Codex and Antigravity). False for Grok, Cursor and Muse, which stay on their
  * account until moving them is known to work; only new agents follow a pick or the default.
  */
 export const HAND_OFF: Record<Family, boolean> = {
@@ -145,7 +152,8 @@ export const HAND_OFF: Record<Family, boolean> = {
   pi: true,
   grok: false,
   cursor: false,
-  antigravity: false,
+  antigravity: true,
+  muse: false,
 };
 
 /** Stands for a proxy's password (or a user name with none) wherever the proxy is shown. */

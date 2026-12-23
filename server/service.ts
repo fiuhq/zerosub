@@ -104,6 +104,7 @@ import { detectAzureLimit, detectAzureSignOut, detectBedrockAutoModeRefusal, det
 import { canSignInWithBrowser } from "./machine";
 import { readMainProxy } from "./main-proxy";
 import { equivalentMode, withinMode } from "./modes";
+import { antigravityConversationId, copyAntigravityConversation } from "./antigravity";
 import { homesDir, inHomesDir, isOwnHome, reachesCliHome, shownPath } from "./paths";
 import { chooseHomesDir, chooseImportedHome, chooseImportedPiHome, homesDirFor, PLACED, placeFor, type PlacedFamily } from "./placement";
 import { maskProxy, normalizeProxy } from "./proxy";
@@ -2184,6 +2185,10 @@ export class Service {
         return;
       }
       const hit = azure || openAiKey ? detectAzureLimit(turn) : bedrock ? detectBedrockLimit(turn) : adapter.detectLimit(turn);
+      if (hit && family === "antigravity") {
+        const model = await this.modelOf(context.paseo, agentId);
+        if (model && model.toLowerCase() !== "default") hit.scope = model;
+      }
       const bedrockRefusal = bedrock ? detectBedrockRefusal(turn) : null;
       const refusal = azure
         ? detectAzureSignOut(turn)
@@ -2814,7 +2819,24 @@ export class Service {
       return this.moveOff(paseo, agentId, family, account.id, row, endedAt);
     }
 
-    // A ChatGPT thread can't move to another account; carry the work on in a new agent there.
+    try {
+      if (family === "antigravity" && await this.untouchedSince(paseo, agentId, endedAt) &&
+          await this.switchAntigravityInPlace(paseo, agentId, account, next, "auto")) {
+        this.switchGuard.note(agentId, now);
+        const continued = this.prefs.autoContinue && await this.untouchedSince(paseo, agentId, endedAt);
+        await this.appendRow(paseo, agentId, { ...base, to: next.label, reason, outcome: "switched", sameConversation: true, continued });
+        if (continued) await this.carryOn(paseo, agentId, endedAt);
+        return;
+      }
+    } catch (error) {
+      log(`could not switch ${agentId} on ${next.label}`, error);
+      await this.appendRow(paseo, agentId, {
+        ...base, to: next.label, reason, outcome: "stayed", detail: describe(error),
+      });
+      return;
+    }
+
+    // If the native session cannot move, carry the work on in a new agent.
     if (!this.prefs.autoContinue || !HAND_OFF[family]) {
       await this.appendRow(paseo, agentId, {
         ...base,
@@ -2828,15 +2850,15 @@ export class Service {
     const paid = isPaidStandIn(next, this.prefs.paidApiFallback);
     const why =
       (reason === "limit"
-        ? `its ChatGPT account (${account.label}) reached its usage limit`
-        : `its ChatGPT account (${account.label}) was signed out`) +
+        ? `its ${FAMILY_LABEL[family]} account (${account.label}) reached its usage limit`
+        : `its ${FAMILY_LABEL[family]} account (${account.label}) was signed out`) +
       (paid
         ? ` and every other ChatGPT account is out too, so it moved to ${
             isAzureAccount(next) ? `Azure OpenAI (${next.label}, a paid API billed per token)` : `an OpenAI API key (${next.label}, billed per use)`
           }`
         : "");
     try {
-      const continuation = await this.continueElsewhere(paseo, agentId, next, why, timeline, "auto");
+      const continuation = await this.continueElsewhere(paseo, agentId, next, why, timeline, "auto", endedAt);
       this.switchGuard.note(agentId, now);
       await this.appendRow(paseo, agentId, {
         ...base,
@@ -4393,6 +4415,67 @@ export class Service {
     );
   }
 
+  private async switchAntigravityInPlace(
+    paseo: PaseoApi, agentId: string, from: StoredAccount, to: StoredAccount, source: "auto" | "user",
+  ): Promise<boolean> {
+    const initial = await snapshot(paseo, agentId);
+    if (!initial || initial.archivedAt || initial.status === "closed") return false;
+    const before = await waitForSource(paseo, initial, source);
+    const sessionId = before.runtimeInfo?.sessionId;
+    if (!sessionId || before.status === "closed") return false;
+    const nativeId = antigravityConversationId(sessionId);
+    if (!nativeId) return false;
+    const copied = await copyAntigravityConversation(nativeId, this.homeNow(from), this.homeNow(to)).catch((error: unknown) => {
+      log(`could not snapshot Antigravity conversation for ${agentId}`, error);
+      return false;
+    });
+    if (!copied) return false;
+    const current = await snapshot(paseo, agentId);
+    if (!current || !ready(current) || current.status === "closed" || current.lastUserMessageAt !== before.lastUserMessageAt) {
+      throw new Error("The original chat changed during the switch. Try again when it is idle.");
+    }
+    let previous: Binding | undefined;
+    const switched: Binding = { accountId: to.id, source, at: new Date().toISOString() };
+    await this.store.update((draft) => {
+      const target = findAccount(draft, to.id);
+      if (!target?.signedIn || target.disabled || target.identity !== to.identity ||
+          this.runningOn(draft, agentId, "antigravity") !== from.id) {
+        throw new Error("The Antigravity account changed during the switch. Check Accounts and try again.");
+      }
+      previous = draft.bindings[agentId];
+      draft.bindings[agentId] = switched;
+    });
+    let result: ReopenResult | undefined;
+    let landed = false;
+    try {
+      result = await this.reopenAgent(paseo, agentId, { settle: source === "auto", sameConversation: true });
+      const after = result.outcome === "reopened" ? await snapshot(paseo, agentId).catch(() => undefined) : undefined;
+      landed = after?.runtimeInfo?.sessionId === sessionId &&
+        (await this.store.read()).sessions[agentId]?.accountId === to.id;
+      if (landed) return true;
+    } finally {
+      if (!landed) {
+        this.deferred.delete(agentId);
+        await this.store.update((draft) => {
+          if (!sameBinding(draft.bindings[agentId], switched)) return;
+          draft.bindings[agentId] = previous ?? { accountId: from.id, source: "thread", at: new Date().toISOString() };
+        });
+      }
+    }
+    if (result?.outcome === "failed" && result.timedOut) {
+      throw new Error("Paseo did not confirm the Antigravity reload. Check the original tab before retrying.");
+    }
+    if (result?.outcome === "reopened" || this.runningOn(await this.store.read(), agentId, "antigravity") !== from.id) {
+      const restored = await this.reopenAgent(paseo, agentId, { sameConversation: true });
+      const original = restored.outcome === "reopened" ? await snapshot(paseo, agentId).catch(() => undefined) : undefined;
+      if (restored.outcome === "deferred") this.deferred.delete(agentId);
+      if (original?.runtimeInfo?.sessionId !== sessionId || this.runningOn(await this.store.read(), agentId, "antigravity") !== from.id) {
+        throw new Error("Paseo could not restore the original Antigravity session. Check that tab before retrying.");
+      }
+    }
+    return false;
+  }
+
   private async continueElsewhere(
     paseo: PaseoApi,
     agentId: string,
@@ -4400,14 +4483,18 @@ export class Service {
     why: string,
     timeline: readonly AgentTimelineItem[] | undefined,
     source: "auto" | "user",
+    endedAt?: number,
   ): Promise<Continuation> {
-    // Only a conversation that can't change accounts in place needs a continuation tab.
-    if (!this.adapters[target.family].portable) return this.continuations.continue(paseo, agentId, target, why, source);
-    return continueInNewAgent({
+    if (target.family === "codex") return this.continuations.continue(paseo, agentId, target, why, source);
+    if (endedAt !== undefined && !(await this.untouchedSince(paseo, agentId, endedAt))) {
+      throw new Error("The original chat was used or closed after the quota error.");
+    }
+    const items = timeline ?? (await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 500 })).entries.map((entry) => entry.item);
+    const continuation = await continueInNewAgent({
       paseo,
       sourceAgentId: agentId,
-      timeline,
-      why,
+      deferPrompt: true,
+      previous: FAMILY_LABEL[target.family],
       parentId: await this.continuations.parentFor(paseo, agentId),
       accountId: target.id,
       bind: async (newAgentId) => {
@@ -4420,6 +4507,20 @@ export class Service {
         });
       },
     });
+    const created = await waitForCreated(paseo, continuation.agentId);
+    const state = await this.store.read();
+    const current = findAccount(state, target.id);
+    if (!created || !ready(created) || created.status !== "idle" || created.lastUserMessageAt ||
+        !current?.signedIn || current.disabled || current.identity !== target.identity ||
+        state.sessions[continuation.agentId]?.accountId !== target.id ||
+        state.bindings[continuation.agentId]?.accountId !== target.id) {
+      throw new Error(`The new tab is not ready on ${target.label}. No conversation context was sent.`);
+    }
+    if (endedAt !== undefined && !(await this.untouchedSince(paseo, agentId, endedAt))) {
+      throw new Error("The original chat was used or closed during the switch. No conversation context was sent.");
+    }
+    await paseo.agents.ref(continuation.agentId).send(continuationPrompt(buildTranscript(items), why, FAMILY_LABEL[target.family]));
+    return continuation;
   }
 
   // ------------------------------------------------------------------ reopening sessions
@@ -5417,7 +5518,7 @@ export class Service {
     const state = await this.store.read();
     for (const family of FAMILIES) {
       const availability = this.availability.get(family);
-      // An optional provider (Pi, Grok, Cursor) is only missed once an account of it was added.
+      // An optional provider (Pi, Grok, Cursor, Muse) is only missed once an account of it was added.
       if (OPTIONAL[family] && !state.accounts.some((account) => account.family === family && account.kind === "managed")) continue;
       if (availability && !availability.ok) {
         warnings.push(
@@ -5445,6 +5546,10 @@ export class Service {
       warnings.push(
         `The daemon's environment sets ${cursorLogin.join(" and ")}. Cursor agents on your CLI login use ${it}, and cursor-agent saves ${it} as that login; added Cursor accounts don't.`,
       );
+    }
+    // Only once Muse is on the Accounts screen (its CLI login registered or an account of it added), like `shownFamilies`.
+    if (process.env.META_API_KEY && state.accounts.some((account) => account.family === "muse")) {
+      warnings.push("The daemon's environment sets META_API_KEY. Muse agents on your CLI login use it instead of a Meta sign-in; added Muse accounts don't.");
     }
     if (!(await this.canReopen(this.paseo))) {
       warnings.push(
@@ -5731,19 +5836,28 @@ export class Service {
       }
       if (info.hasHistory) {
         const binding = state.bindings[agentId];
-        const current = binding?.source === "thread" ? binding.accountId : this.runningOn(state, agentId, family);
+        const current = binding?.source === "thread" ? binding.accountId : state.sessions[agentId]?.accountId ?? binding?.accountId ?? this.runningOn(state, agentId, family);
         if (current === target.id) return emptySummary();
         if (!HAND_OFF[family]) throw new Error(stays(family, findAccount(state, current)?.label ?? null));
         const from = findAccount(state, current)?.label ?? null;
-        const handoff = (async (): Promise<ReopenSummary> => {
-          const continuation = await this.withSwitch(agentId, () => this.continueElsewhere(
+        const handoff = this.withSwitch(agentId, async (): Promise<ReopenSummary> => {
+          const original = findAccount(state, current);
+          if (family === "antigravity" && original && await this.switchAntigravityInPlace(paseo, agentId, original, target, "user")) {
+            await this.appendRow(paseo, agentId, {
+              family, from, to: target.label, reason: "manual", resetsAt: null,
+              continued: false, continuedIn: null, toFamily: null, toProvider: null,
+              outcome: "switched", sameConversation: true, detail: null, at: new Date().toISOString(),
+            });
+            return { ...emptySummary(), reopened: [agentId] };
+          }
+          const continuation = await this.continueElsewhere(
             paseo,
             agentId,
             target,
-            `you moved the work to your ChatGPT account "${target.label}"`,
+            `you moved the work to your ${FAMILY_LABEL[family]} account "${target.label}"`,
             undefined,
             "user",
-          ));
+          );
           await this.appendRow(paseo, agentId, {
             family,
             from,
@@ -5759,7 +5873,7 @@ export class Service {
             at: new Date().toISOString(),
           });
           return { ...emptySummary(), continuedIn: continuation };
-        })();
+        });
         if (await settles(handoff, replyBy - Date.now())) return handoff;
         // Creating the other tab outlasts the RPC: it finishes in the background, and says if it can't.
         handoff.catch(async (error: unknown) => {
@@ -6179,7 +6293,7 @@ export class Service {
     const account = findAccount(state, accountId);
     if (!account) throw new Error("That account no longer exists.");
     if (account.kind === "main") {
-      throw new Error("Your CLI login can't be removed here. Sign out with `claude auth logout`, `codex logout`, `grok logout`, `cursor-agent logout`, Antigravity's /logout, or Pi's /logout instead.");
+      throw new Error("Your CLI login can't be removed here. Sign out with `claude auth logout`, `codex logout`, `grok logout`, `cursor-agent logout`, `muse logout`, Antigravity's /logout, or Pi's /logout instead.");
     }
     let archived: string[] = [];
     if (!this.adapters[account.family].portable) {
@@ -7814,11 +7928,22 @@ function sameSubscription(state: StoredState, account: StoredAccount): StoredAcc
  * Kimi Code, Copilot and OpenCode Go aren't among them: signing in again to the subscription their CLI
  * already uses is refused as a duplicate, as before.
  */
-const PAIRABLE_FAMILIES: ReadonlySet<Family> = new Set<Family>(["claude", "codex", "grok", "cursor", "antigravity"]);
+const PAIRABLE: Record<Family, boolean> = {
+  claude: true,
+  codex: true,
+  kimi: false,
+  copilot: false,
+  opencode: false,
+  pi: false,
+  grok: true,
+  cursor: true,
+  antigravity: true,
+  muse: true,
+};
 
 /** Pair Codex logins only when both the workspace and its member are known. */
 function canPairSubscription(family: Family, account: StoredAccount, login: Pick<Identity, "identity" | "email">): boolean {
-  if (!PAIRABLE_FAMILIES.has(family) || account.auth !== "subscription") return false;
+  if (!PAIRABLE[family] || account.auth !== "subscription") return false;
   if (family === "codex" && (!account.email || !login.email || withoutWorkspace(account.identity) || withoutWorkspace(login.identity))) return false;
   return sameAccountIdentity(family, account, login);
 }

@@ -7,6 +7,7 @@ import { KimiAdapter } from "./server/kimi";
 import { OpenCodeGoAdapter } from "./server/opencode";
 import { CursorAdapter } from "./server/cursor";
 import { GrokAdapter } from "./server/grok";
+import { MuseAdapter } from "./server/muse";
 import { PiAdapter } from "./server/pi";
 import { CodexModelUnavailable } from "./server/routing";
 import { Service, describe } from "./server/service";
@@ -59,6 +60,7 @@ export default function contribute(server: PluginServerContext) {
     grok: new GrokAdapter(),
     cursor: new CursorAdapter(),
     antigravity: new AntigravityAdapter(),
+    muse: new MuseAdapter(),
   });
 
   const settings = server.registerSettings(preferences);

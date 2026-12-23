@@ -104,7 +104,7 @@ export function AccountsSurface(props: PluginSurfaceProps & { store: ZeroSubStor
             ) : null}
           </View>
           <Text style={text.muted}>
-            Keep several {familyPhrase([...FALLBACK_ORDER, "grok", "cursor"])} accounts signed in, and run Pi on several Anthropic API keys. Each agent uses one;{" "}
+            Keep several {familyPhrase([...FALLBACK_ORDER, "grok", "cursor", "muse"])} accounts signed in, and run Pi on several Anthropic API keys. Each agent uses one;{" "}
             {state?.autoSwitch
               ? state.autoContinue
                 ? `when a ${familyPhrase(FALLBACK_ORDER, "or")} account runs out, agents move to the one whose spare quota runs out soonest and keep going.`
