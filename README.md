@@ -1,6 +1,6 @@
 # ZeroSub
 
-Use several Claude, ChatGPT (Codex), Kimi Code, GitHub Copilot, OpenCode Go, Grok, Cursor and Antigravity subscriptions side by side in [Paseo](https://paseo.sh), without logging in and out of the CLI, and run Paseo's Pi agents on several Anthropic API keys, each with its own proxy.
+Use several Claude, ChatGPT (Codex), Kimi Code, GitHub Copilot, OpenCode Go, Grok, Cursor, Antigravity and Muse subscriptions side by side in [Paseo](https://paseo.sh), without logging in and out of the CLI, and run Paseo's Pi agents on several Anthropic API keys, each with its own proxy.
 
 ![ZeroSub accounts dashboard showing Claude and ChatGPT (Codex) accounts, usage bars, and Automatic switching toggles](https://raw.githubusercontent.com/kapybara-org/zerosub/main/images/dashboard.png)
 
@@ -430,6 +430,24 @@ How it works:
 
 Built against cursor-agent 2026.11.13 and Paseo 0.15.4 on Linux. Sign-in up to the printed link, signed-out status and the folder layout were checked against the real CLI, and a separate daemon verified signing in to completion (from a phone) and two accounts running at once. Resuming a conversation on a second account and reaching a plan limit haven't been verified yet.
 
+## Muse accounts
+
+Muse is optional too, and Linux only for now. Nothing about it shows until Paseo's built-in Muse Code provider (`muse`) is enabled and `muse` 1.3 or later runs where the daemon runs, or until you've added a Muse account. Its first card is `muse`'s own login (`~/.config/muse/auth.json`), and agents on it run as Paseo would run them.
+
+- **Add account** under Muse runs `muse login` for a new account. Open the device page ZeroSub shows on any device, check that it shows the same code, and approve it. Use a private window: the page approves whichever Meta account the browser is signed in to.
+- **Each conversation stays on its account**, as Cursor and Grok conversations do: pick an account for a new Muse agent from its account button, with `/account` or the next-new-agent pick, or make it the default. To use another account for a conversation, start a new agent. Changing the default doesn't move existing conversations.
+- **Usage** comes from `muse usage --json`, run with the account's folder: Muse's 5-hour block and its week. New agents skip an account whose usage is full, and a turn that stops at Muse's usage limit marks the account limited, so new agents go elsewhere; the agent itself stays where it is.
+- An account that still has Muse conversations on it can't be removed until you archive them.
+
+How it works:
+
+- `muse` keeps its login in `muse/auth.json` under `XDG_CONFIG_HOME` (`~/.config`). Each added account has a home in `$PASEO_HOME/zerosub/homes/muse-<id>` that its agents get as that variable. As for Cursor, the agent's tools get it too, so the home mirrors your real `$XDG_CONFIG_HOME` (or `~/.config`): every entry is linked into it. Only `muse/` is the account's, and in it only `auth.json` (and its lock): `settings.json` and `trust.json` link back to yours.
+- Muse's sessions, memory and caches are in `$XDG_DATA_HOME/muse` (`~/.local/share/muse`), which no account moves, so every account's sessions are in the same place.
+- A Paseo provider entry that brings its own `META_API_KEY` or `XDG_CONFIG_HOME` in its `env` is left exactly as configured. A `META_API_KEY` in the daemon's environment is blanked for added accounts, and ZeroSub warns that your CLI login uses it.
+- ZeroSub reads who is signed in from the display fields of the home's `auth.json` (`user_email`), never its keys, and whether the login works from `muse usage`.
+
+Built against Muse Code 1.5.1 and Paseo 0.22.2 on Linux. The account folder layout (login kept apart, settings read through the links) was checked against the real CLI, and a second real account was signed in from the Accounts screen next to the CLI login, each reading its own usage. Resuming a conversation on another account, and the exact wording of a usage-limit turn as Paseo reports it, haven't been verified, which is why conversations stay on their account.
+
 ## Several hosts
 
 Paseo installs plugins per host (daemon), so install ZeroSub on each host whose agents should use it. When more than one host has it, Paseo shows a single **Accounts (ZeroSub)** item with a host picker at the top.
@@ -686,7 +704,7 @@ rm -rf ~/.paseo/zerosub
 
 On Linux, ZeroSub works with Paseo's built-in Antigravity provider and `agy` 1.5 or later, as well as custom ACP profiles (`extends: "acp"`) that run `agy` (by path, or `agy-<version>`) with `acp`. Entries that are disabled, pass their own directory or endpoint flags (`--gemini-dir`, `--gemini_dir`, `--app-data-dir`, `--app_data_dir`, `--cli_dir_name`, `--cloud_code_endpoint`, `--use_stubby_auth`), or set `HOME`, `USERPROFILE`, or Antigravity auth variables in `env` are left as configured. The CLI login uses the same environment as Paseo. To add an isolated sign-in, choose **Antigravity → Add account → Google sign-in**, open Google's sign-in page, then paste the code it returns.
 
-Each added account runs `agy` with a private home directory and its own file-backed sign-in. Tools launched by that agent inherit the account's home. Select an account or make it the default for new agents. Existing conversations stay with their original home. The CLI account appears when ZeroSub detects a sign-in or when an existing conversation uses it. If its personal Google sign-in matches an added account, ZeroSub pauses the duplicate for new agents. To choose which one to use, make that entry the default. On SSH and on Linux hosts without a D-Bus session bus, ZeroSub reads the sign-in's email from agy's token file. On a desktop it uses Linux Secret Service via `secret-tool` (provided by `libsecret-tools` on Debian and Ubuntu), and checking the keyring for a desktop sign-in uses `gdbus` (`libglib2.0-bin`). When `agy` asks for a sign-in while one is stored, ZeroSub counts the account as signed out only if Google's token service (`oauth2.googleapis.com`) completes a TLS handshake, through `agy`'s proxy if one is set: offline, the account keeps its last state. ZeroSub shows the quota buckets from `agy /usage` for reference.
+Each added account runs `agy` with a private home directory and its own file-backed sign-in. Tools launched by that agent inherit the account's home. Select an account or make it the default for new agents. From an idle conversation’s Account menu, choose another Antigravity account. ZeroSub uses `sqlite3` to copy that conversation and reopen the same tab under the selected login. If the conversation cannot be copied or reopened safely, ZeroSub can carry the conversation into a new tab. With **Automatic switching** enabled, a quota error can switch to another eligible account, and **Keep going after a switch** resumes the work. The CLI account appears when ZeroSub detects a sign-in or when an existing conversation uses it. If its personal Google sign-in matches an added account, ZeroSub pauses the duplicate for new agents. To choose which one to use, make that entry the default. On SSH and on Linux hosts without a D-Bus session bus, ZeroSub reads the sign-in's email from agy's token file. On a desktop it uses Linux Secret Service via `secret-tool` (provided by `libsecret-tools` on Debian and Ubuntu), and checking the keyring for a desktop sign-in uses `gdbus` (`libglib2.0-bin`). When `agy` asks for a sign-in while one is stored, ZeroSub counts the account as signed out only if Google's token service (`oauth2.googleapis.com`) completes a TLS handshake, through `agy`'s proxy if one is set: offline, the account keeps its last state. ZeroSub shows the quota buckets from `agy /usage` for reference.
 
 To open a saved Google account in a terminal, run `agy` with `HOME` set to that account's private folder and `SSH_CONNECTION=paseo`. Run it on the same host and as the same user as the Paseo daemon. This reuses the account's file-backed login and can open its saved conversations.
 

@@ -348,14 +348,16 @@ export function SignInSteps({
   const [codeError, setCodeError] = useState<string | null>(null);
 
   // Paste flow: the browser link completes by itself; the code link works from any device. A link
-  // flow's one link works from any device too: the CLI asks the provider whether it was used (Cursor's).
+  // flow's one link works from any device too: the CLI asks the provider whether it was used (Cursor's),
+  // or the provider's device page carries its code and only asks to confirm it (Muse's).
   const anywhere = FAMILY_SIGN_IN[family] === "link";
   const pasteFlow = FAMILY_SIGN_IN[family] === "paste" && (method === "code" || !login.url) && Boolean(login.codeUrl);
   const link = pasteFlow ? login.codeUrl : login.url ?? login.codeUrl;
   // Signing in on claude.ai or chatgpt.com leaves that browser signed in as the added account, so
   // the person's own links (chats, artifacts) would then open on it. A private window keeps the
   // sign-in apart; copying the link is the step that leads there, so it comes first.
-  const privateWindow = family === "claude" || family === "codex";
+  // The same goes for a Meta sign-in: Muse's device page approves whichever Meta account the browser is on.
+  const privateWindow = family === "claude" || family === "codex" || family === "muse";
 
   const open = useCallback(() => {
     if (link) void openExternalUrl(link).catch((error: unknown) => toast.error(describe(error)));
@@ -468,7 +470,7 @@ export function SignInSteps({
       </Step>
 
       {login.userCode ? (
-        <Step theme={theme} number={2} title="Enter this code on that page">
+        <Step theme={theme} number={2} title={family === "muse" ? "Check that the page shows this code" : "Enter this code on that page"}>
           <Text selectable style={text.mono}>
             {login.userCode}
           </Text>
