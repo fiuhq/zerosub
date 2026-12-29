@@ -89,6 +89,8 @@ function fakePaseo(listed: (agentId: string) => boolean) {
   const timelines = new Map<string, Row[]>();
   const sent: Array<{ agentId: string; text: string }> = [];
   const notes: Array<{ agentId: string; row: SwitchRow }> = [];
+  /** The workspaces a new tab was asked for in; none is ever made. */
+  const tabs: string[] = [];
   const add = (agentId: string, item: AgentTimelineItem, turnId?: string) => {
     const rows = timelines.get(agentId) ?? [];
     rows.push({ item, ...(turnId ? { turnId } : {}) });
@@ -119,6 +121,17 @@ function fakePaseo(listed: (agentId: string) => boolean) {
   };
   const paseo = {
     config: { get: async () => ({ config: { providers: {} } }) },
+    workspaces: {
+      ref: (workspaceId: string) => ({
+        refresh: async () => ({ projectId: "project-x" }),
+        agents: {
+          create: async () => {
+            tabs.push(workspaceId);
+            throw new Error("No tabs in this test.");
+          },
+        },
+      }),
+    },
     agents: {
       list: async () => ({
         entries: [...agents.values()].filter((entry) => listed(entry.id)).map((entry) => ({ agent: structuredClone(entry) })),
@@ -137,12 +150,15 @@ function fakePaseo(listed: (agentId: string) => boolean) {
             notes.push({ agentId, row: item.data });
             add(agentId, { ...item, pluginId: "zerosub" } as unknown as AgentTimelineItem);
           },
-          refetch: async (request: { limit?: number } = {}) => ({ entries: (timelines.get(agentId) ?? []).slice(-(request.limit ?? 500)) }),
+          refetch: async (request: { limit?: number } = {}) => {
+            const all = (timelines.get(agentId) ?? []).map((row, index) => ({ ...row, timestamp: new Date(index * 1_000).toISOString(), seqStart: index + 1, seqEnd: index + 1 }));
+            return { epoch: "epoch-1", window: { maxSeq: all.length }, entries: all.slice(-(request.limit ?? 500)) };
+          },
         },
       }),
     },
   };
-  return { paseo, agents, agent, add, sent, notes, timelines };
+  return { paseo, agents, agent, add, sent, notes, tabs, timelines };
 }
 
 interface SetUpOptions {
@@ -740,6 +756,58 @@ describe("continuing agents when a limit resets", () => {
     await t.resume();
     expect(t.sent).toEqual([{ agentId: AGENT, text: DEFAULT_CONTINUE_PROMPT }]);
     expect(t.rows().at(-1)).toMatchObject({ reason: "limit", outcome: "stayed", from: "home", to: "home", continued: true, resumed: true });
+  });
+
+  describe("a closed agent, while the only account with room is kept for another project,", () => {
+    const keptForAnother = { projectId: "project-y", accountId: HOME, name: null };
+
+    it("keeps its ChatGPT task waiting rather than carrying it on there", async () => {
+      const main = MAIN_ACCOUNT_ID.codex;
+      const t = await setUp({
+        accounts: [
+          { ...account(main, "chatgpt", "main"), family: "codex" },
+          { ...account(HOME, "spare", "managed", limited), family: "codex" },
+        ],
+      });
+      await t.store.update((draft) => {
+        draft.projects = [keptForAnother];
+        draft.bindings[AGENT] = { accountId: main, source: "thread", at: new Date().toISOString() };
+      });
+      t.agent(AGENT, { provider: "codex" });
+      await t.turn(AGENT);
+      await t.service.onAgentClosed(AGENT);
+      t.agents.get(AGENT)!.status = "closed";
+      await t.reset(HOME);
+      await t.resume();
+      expect(t.tabs).toEqual([]);
+      expect((await t.waits())[AGENT]).toBeDefined();
+
+      // No longer kept for the other project, the account takes the task in a new tab.
+      await t.store.update((draft) => {
+        draft.projects = [];
+      });
+      await t.resume();
+      expect(t.tabs).toEqual(["ws-1"]);
+    });
+
+    it("sends a Claude agent nothing until its own account resets", async () => {
+      const t = await setUp({ accounts: [account(WORK, "work", "main"), account(HOME, "home", "managed", limited)] });
+      await t.store.update((draft) => {
+        draft.projects = [keptForAnother];
+      });
+      await t.turn(AGENT);
+      await t.service.onAgentClosed(AGENT);
+      t.agents.get(AGENT)!.status = "closed";
+      await t.reset(HOME);
+      await t.resume();
+      expect(t.sent).toEqual([]);
+      expect((await t.waits())[AGENT]).toBeDefined();
+
+      await t.reset(WORK);
+      await t.resume();
+      expect(t.sent).toEqual([{ agentId: AGENT, text: DEFAULT_CONTINUE_PROMPT }]);
+      expect(t.rows().at(-1)).toMatchObject({ to: "work", resumed: true });
+    });
   });
 
   describe("after a restart", () => {

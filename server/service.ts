@@ -2120,8 +2120,8 @@ export class Service {
   }
 
   /** Accounts set aside for projects other than this agent's. */
-  private reserved(state: StoredState, agentId: string): Set<string> {
-    return reservedElsewhere(state, state.sessions[agentId]?.projectId);
+  private reserved(state: StoredState, agentId: string, projectId = state.sessions[agentId]?.projectId): Set<string> {
+    return reservedElsewhere(state, projectId);
   }
 
   /** A turn uses the account from its first token, so a long one keeps its usage fresh too. */
@@ -3355,9 +3355,9 @@ export class Service {
   }
 
   /** The account the agent's next turn would run on: where its session is open, or, closed, wherever routing opens it. */
-  private nextTurnOn(state: StoredState, agentId: string, family: Family, info: AgentInfo): string | undefined {
+  private nextTurnOn(state: StoredState, agentId: string, family: Family, info: AgentInfo, projectId: string | null | undefined): string | undefined {
     if (isLive(info.status)) return this.runningOn(state, agentId, family);
-    return this.targetFor(state, agentId, family, this.standingIn(state, agentId, family, false));
+    return this.targetFor(state, agentId, family, this.standingIn(state, agentId, family, false), projectId);
   }
 
   /**
@@ -3442,14 +3442,15 @@ export class Service {
     const model = this.agentModels.get(agentId);
     const roomy = (account: StoredAccount | undefined): account is StoredAccount =>
       account?.family === family && isUsable(account, Date.now(), model, this.usage.get(account.id));
-    const on = this.nextTurnOn(state, agentId, family, info);
+    const projectId = (await this.projectOf(paseo, info.workspaceId)) ?? state.sessions[agentId]?.projectId;
+    const on = this.nextTurnOn(state, agentId, family, info, projectId);
     let target = findAccount(state, on);
     let handOff = false;
     if (!roomy(target)) {
       // A Claude agent is moved first (see above). A ChatGPT task carries on in its tab for an account with room.
       if (this.adapters[family].portable || !HAND_OFF[family]) return false;
       const scoped = this.agentState(state, agentId);
-      const out = new Set([...this.reserved(scoped, agentId), on ?? wait.accountId]);
+      const out = new Set([...this.reserved(scoped, agentId, projectId), on ?? wait.accountId]);
       target =
         mostAvailable(scoped, family, (id) => this.usage.get(id), now, out, this.early, false, this.pacing(now), model) ??
         (this.prefs.paidApiFallback ? mostAvailable(scoped, family, (id) => this.usage.get(id), now, out, this.early, true, undefined, model) : undefined);
@@ -3483,7 +3484,7 @@ export class Service {
       // started, or unarchive the agent: the reading and saving took a while.
       const fresh = await this.store.read();
       const latest = await findAgent(paseo, agentId);
-      if (latest === undefined || (latest && this.nextTurnOn(fresh, agentId, family, latest) !== on)) {
+      if (latest === undefined || (latest && this.nextTurnOn(fresh, agentId, family, latest, projectId) !== on)) {
         // Paseo couldn't say, or it would run elsewhere now: a later pass looks again.
         await this.restoreWait(agentId, wait);
         return false;
@@ -4880,7 +4881,14 @@ export class Service {
    * How routing would open this agent's next session now, including skipping exhausted accounts.
    * `current` is the account its session runs on, which it keeps while that can stand in.
    */
-  private routeFor(state: StoredState, agentId: string, family: Family, current?: string, paid = this.paidFor(family, agentId)): RouteDecision | null {
+  private routeFor(
+    state: StoredState,
+    agentId: string,
+    family: Family,
+    current?: string,
+    paid = this.paidFor(family, agentId),
+    projectId = state.sessions[agentId]?.projectId,
+  ): RouteDecision | null {
     const now = Date.now();
     return chooseAccount(this.agentState(state, agentId), {
       agentId,
@@ -4894,7 +4902,7 @@ export class Service {
       autoRedeem: this.prefs.autoRedeem,
       portable: this.adapters[family].portable,
       usageOf: (id) => this.usage.get(id),
-      projectId: state.sessions[agentId]?.projectId,
+      projectId,
       early: this.early,
       current,
       pendingOf: (id) => this.pendingOn(id, now),
@@ -4941,8 +4949,8 @@ export class Service {
    * Where this agent's session belongs now. One on a usable stand-in, `current` (see `standingIn`),
    * belongs where it is.
    */
-  private targetFor(state: StoredState, agentId: string, family: Family, current: string | undefined): string | undefined {
-    const target = this.routeFor(state, agentId, family, current)?.account.id;
+  private targetFor(state: StoredState, agentId: string, family: Family, current: string | undefined, projectId?: string | null): string | undefined {
+    const target = this.routeFor(state, agentId, family, current, undefined, projectId)?.account.id;
     // Not one signed out in the agent's own config folder: the agent stays where it is (its folder's own login, say).
     const main = this.agentMains.get(agentId);
     if (target && main && this.scopeSignedOut.get(main)?.has(target)) return undefined;
