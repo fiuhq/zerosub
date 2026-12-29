@@ -391,13 +391,20 @@ describe("a Bedrock account's home (#69)", () => {
     expect(scripts.filter((name) => name.startsWith("claude-"))).toEqual([]);
 
     // Removed, it waits in homes/ to be deleted, bedrock.json and all, and can't come back as a subscription account.
+    // The cleanup pass a removal starts in the background is held back, so the home is still waiting.
     const { paseo } = fakePaseo();
+    const cleanUp = vi.spyOn(service, "cleanUpHomes").mockResolvedValue(undefined);
     await service.remove(paseo as never, accountId);
     expect(Object.keys((await store.read()).cleanup)).toEqual([home]);
     await writeFile(join(home, ".claude.json"), "{}");
     await expect(service.importAccount(home)).rejects.toThrow(/AWS Bedrock account's folder/);
     expect((await store.read()).accounts.some((account) => account.home === home)).toBe(false);
     expect(Object.keys((await store.read()).cleanup)).toEqual([home]);
+
+    cleanUp.mockRestore();
+    await service.cleanUpHomes(paseo as never);
+    expect(await readdir(dirname(home))).toEqual([]);
+    expect((await store.read()).cleanup).toEqual({});
   });
 });
 
