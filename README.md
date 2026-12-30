@@ -515,7 +515,7 @@ ZeroSub never implements OAuth itself and never copies an account's own sign-in 
 
 ## Privacy and security
 
-- Credentials stay in the CLIs' own stores. ZeroSub's registry (`$PASEO_HOME/zerosub/state.json`) holds account names, emails, plans, which agent uses which account, which Paseo projects use which account, continuation links with timeline positions, and, with **Continue agents when a limit resets** on, which stopped agents wait for an account to have room (agent and account IDs and the time each stopped). Handoff text stays in the agents' conversation histories; it isn't copied into the registry.
+- Credentials stay in the CLIs' own stores. ZeroSub's registry (`$PASEO_HOME/zerosub/state.json`) holds account names, emails, plans, which agent uses which account, which Paseo projects use which account, continuation links with timeline positions, and, with **Continue agents when a limit resets** on, which stopped agents wait for an account to have room (agent and account IDs, the time each stopped, and when a quota maximum last refused its follow-up). Handoff text stays in the agents' conversation histories; it isn't copied into the registry.
 - Every write of the registry also leaves a snapshot in `$PASEO_HOME/zerosub/backups/`, readable only by you: the last 5 writes, then the last one of each of 12 recent hours and 7 recent days, 24 files at most. If the registry is missing, empty, not JSON, or has entries that don't validate (a hand edit gone wrong, say), ZeroSub restores the newest snapshot, keeps the damaged file as `state.json.bad-<time>`, and says so in its log.
 - To show Claude usage, ZeroSub reads each account's current access token and calls Anthropic's usage endpoint, the same way Paseo's built-in usage display and `/usage` do. That read includes extra-usage spend; if Anthropic fails to answer it, ZeroSub reads once more without spend, so the usage bars never go missing for it. It never logs or stores tokens and never refreshes them itself. When you refresh usage (the ↻ button beside the title) or use a reset and a token has expired, it runs `claude -p /usage` so Claude Code renews its own sign-in. In the background it does the same at most every 30 minutes per account, and only for a reading that has passed its reset time or an account at its 5-hour or weekly limit. Codex usage comes from `codex app-server`.
 - Grok usage invokes only `grok usage --json`, run with the account's home. ZeroSub doesn't call xAI's endpoints, read Grok's tokens, or interpret successful JSON before its CLI contract is verified.
@@ -555,7 +555,7 @@ ZeroSub never implements OAuth itself and never copies an account's own sign-in 
 
 Call `zerosub.state` on the `zerosub` plugin to read its account and routing state. The response carries `version: 1` as defined by `StateViewSchema`. ZeroSub 1.30.0 and earlier omit `version`. Treat a missing `version` as `1`. Set `refreshUsage` to request a fresh usage reading and pass `accountId` to limit the refresh to one account. [StateViewSchema](shared/model.ts)
 
-`agents` has a row per open agent, so on a busy host it's most of the answer. To poll cheaply, send the last answer's `agentsSince` back as `agentsSince`: when the new answer has `agentsGone`, its `agents` holds only the rows changed since, and `agentsGone` the IDs of the agents that left. An answer without `agentsGone` has every row, as it does for a caller that sends no `agentsSince`. Releases without the option ignore it and send neither field.
+`agents` has a row per open agent (on Paseo 0.23 and later, only those in the caller's Paseo scope), so on a busy host it's most of the answer. To poll cheaply, send the last answer's `agentsSince` back as `agentsSince`: when the new answer has `agentsGone`, its `agents` holds only the rows changed since, and `agentsGone` the IDs of the agents that left. An answer without `agentsGone` has every row, as it does for a caller that sends no `agentsSince`. Releases without the option ignore it and send neither field.
 
 Each `accounts[]` entry exposes these stable fields.
 
@@ -609,6 +609,7 @@ The call throws, and changes nothing, when:
 
 - `allowLimited` is `true` with `accountId: null`.
 - The agent is gone, or its provider uses no ZeroSub accounts.
+- The caller's Paseo account may not change the agent (Paseo 0.23 and later).
 - The account is missing, of another family, signed out or disabled.
 - The account is at its quota maximum, or (without the flag, with automatic switching on) at its limit.
 - `allowLimited` is set for an agent whose conversation can't move in place (Codex, Grok, Cursor, Antigravity, Muse).
