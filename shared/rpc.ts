@@ -418,7 +418,9 @@ export const MoveBeforeLimitReasonSchema = z.enum([
   "auto_switch_off",
   /** The agent is closed, archived or gone. */
   "not_open",
-  /** This RPC doesn't move the agent's provider (Codex, Grok, Cursor, Antigravity, Muse). */
+  /** The caller's Paseo account may not change the agent (Paseo 0.23 and later). */
+  "not_allowed",
+  /** The agent's conversation can't change accounts in place (Codex, Grok, Cursor, Antigravity, Muse). */
   "unsupported_provider",
   /** The account is missing, of another provider, an API key or paid stand-in, or can't take the agent now. */
   "ineligible_target",

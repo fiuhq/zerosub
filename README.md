@@ -10,6 +10,7 @@ Use several Claude, ChatGPT (Codex), Kimi Code, GitHub Copilot, OpenCode Go, Gro
 - **Automatic failover.** When an account hits its 5-hour or weekly limit, the agent moves to the top of **Up next**, the list on the Accounts screen that puts the account whose spare quota resets soonest first, and carries on. New agents skip exhausted accounts. A limit of one model's own window (Claude's **Weekly · Fable** or **Weekly · Opus**, say) only keeps agents on that model off the account: agents on other models keep using it.
 - **Accounts per project.** Pick the Paseo projects whose agents use an account (work projects on the work account, say). Agents in other projects stay off it.
 - **Switch early.** An agent whose turn ends on a nearly full account moves to one with room before its next turn, so it doesn't stop halfway through a task. New agents, and agents that open again (a resume or reload), skip nearly full accounts too.
+- **Quota maximums.** Set a maximum on an account's usage bar. With a Paseo host that supports pre-send hooks, ZeroSub blocks new sends on that account once the latest reading reaches the maximum, even with automatic switching off. Active turns can keep using quota, and usage can rise between readings.
 - **Live usage.** Each account shows its own 5-hour and weekly usage and when they reset, plus any ChatGPT credits or Claude extra usage. Accounts in use refresh about every minute and after each turn, and a limit shows up the moment it hits.
 - **Banked resets.** If a provider has banked limit resets on an account, you can use one from the account card or the agent's account button.
 - **Temporary Codex Fast mode.** Set an end date on the ChatGPT account whose agents should use Fast after a reset. See [Codex Fast mode](#codex-fast-mode).
@@ -653,7 +654,8 @@ Call `zerosub.agents.move_before_limit` on the `zerosub` plugin to move one agen
 | `reload_failed` | yes | The reload failed. The agent stays where it was, and its binding is put back. |
 | `auto_switch_off` | no | Automatic switching is off in ZeroSub. |
 | `not_open` | no | The agent is closed, archived or gone. |
-| `unsupported_provider` | no | This RPC doesn't move Codex, Grok, Cursor, Antigravity or Muse agents, even one whose `zerosub.state` row says `movable` because it has no history yet. |
+| `not_allowed` | no | The caller's Paseo account may not change the agent (Paseo 0.23 and later). |
+| `unsupported_provider` | no | Its conversation can't move in place: Codex, Grok, Cursor, Antigravity and Muse agents, even one whose `zerosub.state` row says `movable` because it has no history yet. Claude, Kimi Code, Copilot, OpenCode Go and Pi agents move. |
 | `ineligible_target` | no | The account is missing, of another provider, an API key or paid stand-in (with or without paid API fallback), signed out, disabled, at its limit, at a quota maximum, or set aside for another project. Also returned when the account reached its limit while the agent reloaded, so routing kept the agent where it was. |
 | `user_pinned` | no | The agent is pinned by the user, by `zerosub.agents.account`, or by `metadata["zerosub.account"]` at creation (that request pins a portable agent too). Release it with `zerosub.agents.account` and `accountId: null` first. |
 | `landed_elsewhere` | no | The reload worked, but routing opened the agent on another account, which `accountId` names. |
