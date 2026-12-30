@@ -16,6 +16,7 @@ const WORK = MAIN_ACCOUNT_ID.claude;
 const HOME = "claude-home";
 const WRITE = ["daemon.manage", "workspace.read", "workspace.write"];
 const READ = ["daemon.manage", "workspace.read"];
+const PROJECT = "prj_1";
 
 let root: string;
 let previousHome: string | undefined;
@@ -58,6 +59,7 @@ async function setUp(agentIds: string[]) {
   const reloads: Array<{ agentId: string; on: string }> = [];
   const redeems: string[] = [];
   const sent: string[] = [];
+  const busy = new Set<string>();
   let letGo = () => {};
   const held = new Promise<void>((resolve) => (letGo = resolve));
 
@@ -74,11 +76,13 @@ async function setUp(agentIds: string[]) {
     ended.catch(() => undefined);
     const call = <T>(work: () => Promise<T>): Promise<T> => (closed ? Promise.reject(new Error("Daemon client closed")) : Promise.race([work(), ended]));
     const agent = (id: string) => ({
-      id, provider: "claude", status: "idle", archivedAt: null, lastUserMessageAt: null, updatedAt: "2026-09-23T00:00:00.000Z", title: id, labels: {},
+      id, provider: "claude", status: busy.has(id) ? "running" : "idle", archivedAt: null, lastUserMessageAt: null, updatedAt: "2026-09-23T00:00:00.000Z", title: id, labels: {},
       pendingPermissions: [], model: "claude-fable-5-2", currentModeId: "acceptEdits", workspaceId: `ws-${id}`, cwd: "/work",
     });
     const paseo = {
       config: { get: () => call(async () => ({ config: { providers: {} } })) },
+      projects: { list: () => call(async () => ({ projects: [{ projectId: PROJECT, projectDisplayName: "app", projectRootPath: "/work" }] })) },
+      workspaces: { ref: (id: string) => ({ refresh: () => call(async () => ({ id, projectId: PROJECT })) }) },
       agents: {
         list: () => call(async () => ({ entries: scope.map((id) => ({ agent: agent(id) })), pageInfo: { hasMore: false, nextCursor: null } })),
         ref: (id: string) => ({
@@ -127,7 +131,7 @@ async function setUp(agentIds: string[]) {
   );
   service.useOwnConnection(own.paseo);
   const on = async (id: string) => (await store.read()).sessions[id]?.accountId;
-  return { service, store, own, connection, notes, reloads, redeems, sent, letGo, on };
+  return { service, store, own, connection, notes, reloads, redeems, sent, busy, letGo, on };
 }
 
 /** Runs an RPC until it answers because what it started takes too long, then closes the caller's connection, as Paseo does. */
@@ -152,6 +156,16 @@ describe("app calls that answer before their moves are done, on Paseo 0.23", () 
     await vi.waitFor(() => expect(t.notes.map((note) => [note.agentId, note.row.outcome])).toEqual([["a", "switched"], ["b", "switched"]]));
     expect(t.reloads).toEqual([{ agentId: "a", on: "own" }, { agentId: "b", on: "own" }]);
     expect([await t.on("a"), await t.on("b")]).toEqual([HOME, HOME]);
+  });
+
+  it("moves every agent of a project given another account, the ones not reached by the answer too", async () => {
+    const t = await setUp(["a", "b"]);
+    const caller = t.connection("caller");
+    const reply = await outlast(caller, t.reloads, () => t.service.setProjects(caller.paseo, HOME, [PROJECT], WRITE));
+    expect(reply.pending).toEqual(["a", "b"]);
+    t.letGo();
+    await vi.waitFor(() => expect(t.notes.map((note) => [note.agentId, note.row.outcome])).toEqual([["a", "switched"], ["b", "switched"]]));
+    expect(t.reloads).toEqual([{ agentId: "a", on: "own" }, { agentId: "b", on: "own" }]);
   });
 
   it("moves every agent back to an account that's enabled again, which alignment wouldn't", async () => {
@@ -224,6 +238,22 @@ describe("agents a caller may not change", () => {
     }
     expect(t.reloads).toEqual([]);
     expect((await t.store.read()).bindings).toEqual({});
+  });
+
+  it.each([
+    { who: "one without permission to write", permissions: READ, scope: ["a", "b"], deferred: [], reopened: [], moved: [] },
+    { who: "one whose workspaces don't have them", permissions: WRITE, scope: [], deferred: [], reopened: [], moved: [] },
+    { who: "one who may", permissions: WRITE, scope: ["a", "b"], deferred: ["a"], reopened: ["b"], moved: ["b", "a"] },
+  ])("follow a project's new account, now or after their turn, only as the caller may change them: $who", async ({ permissions, scope, deferred, reopened, moved }) => {
+    const t = await setUp(["a", "b"]);
+    t.letGo();
+    t.busy.add("a");
+    await t.service.view(t.own.paseo);
+    const reply = await t.service.setProjects(t.connection("caller", scope).paseo, HOME, [PROJECT], permissions);
+    expect(reply).toMatchObject({ deferred, reopened, failed: [], pending: [] });
+    t.busy.clear();
+    await t.service.onTurnEnded({ agent: { id: "a", provider: "claude" }, turnId: "t", outcome: { kind: "canceled" }, timeline: [] } as never, { paseo: t.own.paseo } as never);
+    expect(t.reloads).toEqual(moved.map((agentId) => ({ agentId, on: "own" })));
   });
 });
 

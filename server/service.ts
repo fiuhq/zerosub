@@ -8019,7 +8019,8 @@ export class Service {
    * placements that would hold them elsewhere and move now (busy ones after their turn); an account
    * chosen for an agent, and a ChatGPT thread's own account, stay.
    */
-  async setProjects(paseo: PaseoApi, accountId: string, projectIds: readonly string[]): Promise<ReopenSummary> {
+  async setProjects(paseo: PaseoApi, accountId: string, projectIds: readonly string[], permissions?: readonly string[]): Promise<ReopenSummary> {
+    const replyBy = Date.now() + REPLY_WAIT_MS;
     this.attach(paseo);
     const account = findAccount(await this.store.read(), accountId);
     if (!account) throw new Error("That account no longer exists.");
@@ -8053,7 +8054,9 @@ export class Service {
         if (touched.has(projectId) || offReserved) delete draft.bindings[agentId];
       }
     });
-    return this.reconcile(paseo, "project");
+    const summary = emptySummary();
+    const options = { summary, reach: this.reach(paseo, permissions), ahead: true };
+    return this.answerBy(replyBy, this.reconcile(paseo, "project", undefined, undefined, options), summary);
   }
 
   // ------------------------------------------------------------------ RPC: sign-in

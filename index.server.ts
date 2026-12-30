@@ -185,7 +185,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(forkAgent, ({ agentId, destination }, { paseo }) => service.forkAgent(paseo, agentId, destination));
   server.handle(setAccountEnabled, ({ accountId, enabled }, context) => service.setAccountEnabled(context.paseo, accountId, enabled, permissionsOf(context)));
   server.handle(listProjects, async (_input, { paseo }) => ({ projects: await service.listProjects(paseo) }));
-  server.handle(setAccountProjects, ({ accountId, projectIds }, { paseo }) => service.setProjects(paseo, accountId, projectIds));
+  server.handle(setAccountProjects, ({ accountId, projectIds }, context) => service.setProjects(context.paseo, accountId, projectIds, permissionsOf(context)));
   server.handle(addApiAccount, async (input) => ({ accountId: await service.addApiAccount(input) }));
   server.handle(updateApiAccount, async ({ accountId, ...input }) => {
     await service.updateApiAccount(accountId, input);
