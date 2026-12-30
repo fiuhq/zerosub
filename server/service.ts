@@ -183,6 +183,12 @@ const CLEANUP_TRIES = 3;
 const ENDED_TRIES = 3;
 /** After a reset, limit notices from turns that were already running are stale. */
 const RESET_GRACE_MS = 5 * 60_000;
+/** How long Paseo may take to keep a prompt ZeroSub refused as the user's message (see `usedSince`). */
+const REFUSED_PROMPT_MS = 60_000;
+/** The error Paseo keeps after a prompt ZeroSub refused over a quota maximum (see `checkPromptQuota`). */
+const REFUSED_OVER_MAXIMUM = /^\[System Error\][\s\S]* is at its ZeroSub maximum for /;
+/** Paseo refuses a prompt whose hook takes 30 s, so a check that can't tell sooner lets it go ahead. */
+const PROMPT_CHECK_MS = 10_000;
 const AGENT_LIST_MS = 3_000;
 /** How long a workspace whose project couldn't be read waits before it is read again. */
 const UNKNOWN_PROJECT_MS = 60_000;
@@ -334,6 +340,8 @@ interface AgentInfo {
   named: boolean | null;
   /** The model the agent runs, when Paseo says (a limit of one model's own window depends on it). */
   model: string | null;
+  /** The model Paseo names as it asks about a prompt to the agent (`agent.prompt.before`): the one running first. */
+  promptModel: string | null;
   codexSpeed: CodexSpeedState;
 }
 
@@ -645,9 +653,17 @@ function requestedAccount(request: PluginSessionOpenRequest | AgentCreateRequest
   return typeof value === "string" && value ? value : undefined;
 }
 
+/** The permission Paseo asks for on every request that changes an agent. */
+const WRITE_PERMISSION = "workspace.write";
+
+/** The connection to change an agent on for a caller, or null when the caller may not change it (see `Service.reach`). */
+type Reach = (agentId: string) => Promise<PaseoApi | null>;
+
 export class Service {
   private readonly continuations: CodexContinuations;
   private paseo: PaseoApi | null = null;
+  /** The plugin's own connection, where Paseo gives it one (see `useOwnConnection`). */
+  private own: PaseoApi | null = null;
   private prefs: Preferences = DEFAULT_PREFERENCES;
   private syncingCodexSpeed = false;
   private codexSpeedRescan = false;
@@ -658,6 +674,7 @@ export class Service {
   private readonly usage = new Map<string, Usage>();
   /** Recent live readings per account, so switch early can see where a window is heading. */
   private readonly burn = new BurnTracker();
+  private loadingReadings?: Promise<void>;
   /** Agents whose metadata was asked to hold their ID, so each is asked once. */
   private readonly naming = new Set<string>();
   /** Those for which that failed: their composer can't show the Account control. */
@@ -700,6 +717,17 @@ export class Service {
   private readonly unrouted = new Set<string>();
   /** When each agent's last turn started or ended; see `noteTurn`. */
   private readonly turnAt = new Map<string, number>();
+  /**
+   * When ZeroSub last refused each agent its own follow-up over a quota maximum (`own`), and anyone
+   * else's prompt (`other`), until it lets one through (see `checkPromptQuota`). Paseo keeps a refused
+   * prompt as the user's message, though it never reached the agent: ZeroSub's own is as if never
+   * sent (see `usedSince` and `withoutRefusedFollowUps`), anyone else's is someone writing to it.
+   */
+  private readonly promptRefusals = new Map<string, { own?: number; other?: number }>();
+  /** Follow-ups ZeroSub is sending each agent that its prompt hook hasn't checked yet (see `sendFollowUp`). */
+  private readonly followingUp = new Map<string, number>();
+  /** Paseo asks ZeroSub before each prompt goes out (`agent.prompt.before`, see `checksPrompts`). */
+  private promptHook = false;
   /**
    * When each agent's current turn started: switch early guesses the next turn's length from it, and
    * a Bedrock turn's messages are counted from it (see `countBedrockTurn`).
@@ -835,11 +863,36 @@ export class Service {
     if (routingChanged && this.paseo) void this.alignSessions(this.paseo).catch((error: unknown) => log("aligning agents failed", error));
   }
 
-  /** Remember the plugin's SDK connection for background work (cleanup, failover). */
+  /**
+   * Has background work run on the plugin's own connection (`server.paseo`, Paseo 0.23 and later).
+   * That Paseo closes the one an RPC handler gets once the handler returns, so it can't be kept.
+   */
+  useOwnConnection(paseo: PaseoApi): void {
+    this.own = paseo;
+  }
+
+  /**
+   * Remember a connection for background work (cleanup, failover): the plugin's own, or on an older
+   * Paseo, where every handler gets the plugin's, the one given.
+   */
   attach(paseo: PaseoApi): void {
     if (this.paseo) return;
-    this.paseo = paseo;
+    this.paseo = this.own ?? paseo;
     this.checkCodexSpeed();
+  }
+
+  /**
+   * Which connection an RPC's work on an agent runs on when it can outlast the answer. The caller's
+   * closes with the answer on Paseo 0.23 and later, and a reload cut off there counts as failed though
+   * Paseo finishes it. The plugin's own lasts, but may change any agent, so an agent gets it only once
+   * the caller's shows it, which it does only within the caller's scope, and only with the permission
+   * to change agents. An older Paseo gives every caller the plugin's.
+   */
+  private reach(caller: PaseoApi, permissions: readonly string[] | undefined): Reach {
+    const own = this.own;
+    if (!own || caller === own) return async () => caller;
+    if (!permissions?.includes(WRITE_PERMISSION)) return async () => null;
+    return async (agentId) => ((await findAgent(caller, agentId)) ? own : null);
   }
 
   async start(): Promise<void> {
@@ -856,7 +909,10 @@ export class Service {
     if (this.started) return Promise.resolve();
     this.starting ??= (async () => {
       // The last readings show right away; fresh ones replace them as they arrive.
-      for (const [accountId, reading] of await loadReadings()) if (!this.usage.has(accountId)) this.usage.set(accountId, reading);
+      this.loadingReadings = loadReadings().then((readings) => {
+        for (const [accountId, reading] of readings) if (!this.usage.has(accountId)) this.usage.set(accountId, reading);
+      });
+      await this.loadingReadings;
       await Promise.all(FAMILIES.map((family) => this.ensureFamily(family)));
       this.started = true;
       await this.reportStrayHomes().catch(() => undefined);
@@ -2124,6 +2180,65 @@ export class Service {
     return reservedElsewhere(state, projectId);
   }
 
+  /** Paseo runs `checkPromptQuota` before each prompt goes out (`agent.prompt.before`, getpaseo/paseo#10747). */
+  checksPrompts(): void {
+    this.promptHook = true;
+  }
+
+  /**
+   * Paseo's `agent.prompt.before`: refuses a prompt to an agent whose account is at a quota maximum.
+   * Only that refuses one. When ZeroSub can't tell in time (its registry can't be read, say), the
+   * prompt goes ahead, as it would on a Paseo without the hook.
+   */
+  async checkPromptQuota(
+    request: { agentId: string; provider: string; model: string | null },
+    context: PluginHookContext,
+  ): Promise<void> {
+    // Paseo checks each prompt once, so the first check while ZeroSub sends its follow-up is that one's.
+    const own = this.takeFollowUp(request.agentId);
+    const refusal = await deadline(this.promptRefusal(request, context.paseo), PROMPT_CHECK_MS, "that took too long").catch((error: unknown) => {
+      log(`could not check ${request.agentId}'s prompt against its account's quota maximums; sending it`, error);
+      return null;
+    });
+    if (!refusal) {
+      this.promptRefusals.delete(request.agentId);
+      return;
+    }
+    // ZeroSub's own follow-up never reached the agent, so it's as if never sent. Anyone else's prompt
+    // that Paseo keeps as the user's message is someone writing to it all the same (see `usedSince`).
+    this.promptRefusals.set(request.agentId, { ...this.promptRefusals.get(request.agentId), [own ? "own" : "other"]: Date.now() });
+    throw new Error(refusal);
+  }
+
+  /** Whether a follow-up ZeroSub is sending the agent is still to be checked, which this check then is. */
+  private takeFollowUp(agentId: string): boolean {
+    const left = this.followingUp.get(agentId) ?? 0;
+    if (left > 1) this.followingUp.set(agentId, left - 1);
+    else this.followingUp.delete(agentId);
+    return left > 0;
+  }
+
+  private async promptRefusal(request: { agentId: string; provider: string; model: string | null }, paseo: PaseoApi): Promise<string | null> {
+    const state = await this.store.read();
+    // Without a maximum anywhere, nothing else needs reading.
+    if (!state.accounts.some((account) => account.quotaCeilings && Object.keys(account.quotaCeilings).length > 0)) return null;
+    const family = (await this.families.resolve(paseo))[request.provider];
+    if (!family) return null;
+    return this.maximumRefusal(findAccount(state, this.runningOn(state, request.agentId, family)), request.agentId, request.model);
+  }
+
+  /** Why a prompt to the agent, running `model` on `account`, is refused over a quota maximum; null when it isn't. */
+  private async maximumRefusal(account: StoredAccount | undefined, agentId: string, model: string | null): Promise<string | null> {
+    if (!account?.quotaCeilings) return null;
+    await this.loadingReadings;
+    const runs = model ?? this.agentModels.get(agentId) ?? null;
+    const usage = this.usage.get(account.id);
+    if (usage && Date.parse(usage.fetchedAt) < (this.lastRedeemAt.get(account.id) ?? 0)) return null;
+    const ceiling = quotaCeilingHit(account, usage, Date.now(), runs);
+    if (!ceiling) return null;
+    return `${account.label} is at its ZeroSub maximum for ${ceiling.label} (${account.quotaCeilings[ceiling.id]}%). Wait for the window to reset, choose another account, or raise the maximum in Accounts.`;
+  }
+
   /** A turn uses the account from its first token, so a long one keeps its usage fresh too. */
   async onTurnStarted(agent: { id: string; provider: string }, context: PluginHookContext): Promise<void> {
     this.turnStartedAt.set(agent.id, this.noteTurn(agent.id));
@@ -2315,6 +2430,7 @@ export class Service {
     this.unrouted.delete(agentId);
     this.turnAt.delete(agentId);
     this.turnStartedAt.delete(agentId);
+    this.promptRefusals.delete(agentId);
     this.sameConversationProbe.delete(agentId);
     this.sameConversationBlocked.delete(agentId);
     this.switchGuard.forget(agentId);
@@ -3126,7 +3242,7 @@ export class Service {
    * carries on, show the result. A second request meanwhile is answered `pending` too, and one just
    * after a reset `already_used`; neither spends another.
    */
-  async redeem(paseo: PaseoApi, accountId: string, agentId?: string): Promise<RedeemResult> {
+  async redeem(paseo: PaseoApi, accountId: string, agentId?: string, permissions?: readonly string[]): Promise<RedeemResult> {
     const replyBy = Date.now() + REPLY_WAIT_MS;
     this.attach(paseo);
     const account = findAccount(await this.store.read(), accountId);
@@ -3137,18 +3253,20 @@ export class Service {
     if (this.redeeming.has(account.id)) {
       return pending(`A reset is already being used on ${account.label}. Its limits show here once it's done; don't use another.`);
     }
+    // Checked before the reset, which can outlast the answer.
+    const on = agentId ? await this.reach(paseo, permissions)(agentId) : null;
     const task = (async (): Promise<RedeemResult> => {
       const reply = await this.redeemOn(account, false);
       let continued = false;
-      if (reply.outcome === "reset" && agentId) {
-        continued = await this.continueAfterReset(paseo, agentId, account, reply.message).catch(() => false);
+      if (reply.outcome === "reset" && agentId && on) {
+        continued = await this.continueAfterReset(on, agentId, account, reply.message).catch(() => false);
       }
       return { ...reply, continued };
     })();
     task.catch((error: unknown) => log(`using a reset on ${account.label} failed`, error));
     if (await settles(task, replyBy - Date.now())) return task;
     return pending(
-      `Still using the reset on ${account.label}. Its limits show here once it's done${agentId && this.prefs.autoContinue ? ", and the agent carries on" : ""}; don't use another.`,
+      `Still using the reset on ${account.label}. Its limits show here once it's done${on && this.prefs.autoContinue ? ", and the agent carries on" : ""}; don't use another.`,
     );
   }
 
@@ -3177,6 +3295,10 @@ export class Service {
       await this.noteElsewhere(paseo, agentId, account, "limit", null, elsewhere, "resume");
       return false;
     }
+    // A reading since the reset that still shows a quota maximum it didn't lift (a weekly one, with
+    // the 5-hour window refilled, say) would refuse the follow-up: the agent waits on as it was. One
+    // from before the reset doesn't count (see `maximumRefusal`).
+    if (await this.refusesFollowUp(info, account)) return false;
     // The reset carries it on now, so it no longer waits for an account to have room.
     await this.forgetWait(agentId);
     const at = new Date().toISOString();
@@ -3194,8 +3316,30 @@ export class Service {
       detail,
       at,
     });
-    await paseo.agents.ref(agentId).send(this.prefs.continuePrompt);
+    await this.sendFollowUp(paseo, agentId);
     return true;
+  }
+
+  /**
+   * Whether Paseo would refuse ZeroSub's follow-up to the agent, its next turn running on `account`,
+   * over a quota maximum of the model Paseo names (see `checkPromptQuota`): asked before ZeroSub says
+   * it carries the agent on. Never on a Paseo that doesn't check prompts, nor when that can't be told.
+   */
+  private async refusesFollowUp(info: AgentInfo, account: StoredAccount): Promise<boolean> {
+    if (!this.promptHook) return false;
+    return (await this.maximumRefusal(account, info.id, info.promptModel).catch(() => null)) !== null;
+  }
+
+  /** Sends the agent ZeroSub's follow-up, which `checkPromptQuota` then knows for ZeroSub's own. */
+  private async sendFollowUp(paseo: PaseoApi, agentId: string): Promise<void> {
+    const before = this.followingUp.get(agentId) ?? 0;
+    this.followingUp.set(agentId, before + 1);
+    try {
+      await paseo.agents.ref(agentId).send(this.prefs.continuePrompt);
+    } finally {
+      // Never checked (on a Paseo without the hook, or a send that failed before that): no prompt to tell apart.
+      if ((this.followingUp.get(agentId) ?? 0) > before) this.takeFollowUp(agentId);
+    }
   }
 
   /**
@@ -3252,7 +3396,7 @@ export class Service {
   private async lastTurnHitLimit(paseo: PaseoApi, agentId: string, family: Family): Promise<boolean | null> {
     try {
       const page = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 40 });
-      const timeline = page.entries.map((entry) => entry.item);
+      const timeline = withoutRefusedFollowUps(page.entries.map((entry) => entry.item), this.prefs.continuePrompt);
       return this.adapters[family].detectLimit({ outcome: { kind: "completed" }, timeline }) !== null;
     } catch {
       return null;
@@ -3269,10 +3413,7 @@ export class Service {
       console.log(`[ZeroSub] not continuing ${agentId}: it was used or put away since its limit`);
       return;
     }
-    await paseo.agents
-      .ref(agentId)
-      .send(this.prefs.continuePrompt)
-      .catch((error: unknown) => log(`could not continue ${agentId}`, error));
+    await this.sendFollowUp(paseo, agentId).catch((error: unknown) => log(`could not continue ${agentId}`, error));
   }
 
   /** No turn has started or ended on the agent since `endedAt`, and it's still open. */
@@ -3348,10 +3489,23 @@ export class Service {
   /**
    * Someone used the agent after the turn its limit stopped ended (`stoppedAt`): this run saw a turn of
    * it start or end since, or Paseo has a newer message for it, one sent while ZeroSub was off included.
+   * ZeroSub's own follow-up refused since then over a quota maximum doesn't count: it never reached
+   * the agent. Anyone else's prompt refused that Paseo keeps as the user's message does: someone
+   * wrote to the agent, though it never reached it.
    */
-  private usedSince(agentId: string, info: AgentInfo, stoppedAt: number): boolean {
+  private usedSince(agentId: string, info: AgentInfo, wait: Wait): boolean {
+    const stoppedAt = Date.parse(wait.stoppedAt);
     const noted = this.turnAt.get(agentId);
-    return (noted !== undefined && noted !== stoppedAt) || info.lastMessageAt > stoppedAt;
+    if (noted !== undefined && noted !== stoppedAt) return true;
+    if (info.lastMessageAt <= stoppedAt) return false;
+    // The message is ZeroSub's own follow-up refused since the stop (this run's, or, after a restart,
+    // the one its wait kept: see `restoreWait`), unless someone else's refused since (in the same
+    // millisecond, say) is newer.
+    const refusals = this.promptRefusals.get(agentId);
+    const own = refusals?.own ?? (Date.parse(wait.refusedAt ?? "") || 0);
+    const other = refusals?.other ?? 0;
+    const followUp = own >= stoppedAt && info.lastMessageAt <= own + REFUSED_PROMPT_MS;
+    return !followUp || (other >= own && info.lastMessageAt >= other);
   }
 
   /** The account the agent's next turn would run on: where its session is open, or, closed, wherever routing opens it. */
@@ -3429,7 +3583,7 @@ export class Service {
     if (info === undefined) return false;
     if (info === null || info.archived) return drop("it was archived or deleted");
     if (families[info.provider] !== family) return drop("it no longer runs on this provider");
-    if (this.usedSince(agentId, info, stoppedAt)) return drop("it was used since its limit");
+    if (this.usedSince(agentId, info, wait)) return drop("it was used since its limit");
     // In a turn, or asking for permission: looked at again once it stops.
     if (busy(info) || info.asking) return false;
     if (state.bindings[agentId]?.allowLimited) return drop("it's pinned to its account past the limit");
@@ -3440,8 +3594,12 @@ export class Service {
     if (wait.scope) this.rememberScope(agentId, wait.scope);
     this.agentModes.set(agentId, info.modeId);
     const model = this.agentModels.get(agentId);
+    // Paseo checks the follow-up against the maximums of the model it names (see `checkPromptQuota`),
+    // which can be another than the one ZeroSub has for the agent.
+    const named = this.promptHook ? info.promptModel : null;
     const roomy = (account: StoredAccount | undefined): account is StoredAccount =>
-      account?.family === family && isUsable(account, Date.now(), model, this.usage.get(account.id));
+      account?.family === family && isUsable(account, Date.now(), model, this.usage.get(account.id)) &&
+      !(named && quotaCeilingHit(account, this.usage.get(account.id), Date.now(), named));
     const projectId = (await this.projectOf(paseo, info.workspaceId)) ?? state.sessions[agentId]?.projectId;
     const on = this.nextTurnOn(state, agentId, family, info, projectId);
     let target = findAccount(state, on);
@@ -3489,7 +3647,7 @@ export class Service {
         await this.restoreWait(agentId, wait);
         return false;
       }
-      if (latest === null || latest.archived || busy(latest) || latest.asking || this.usedSince(agentId, latest, stoppedAt) ||
+      if (latest === null || latest.archived || busy(latest) || latest.asking || this.usedSince(agentId, latest, wait) ||
           this.turnAt.get(agentId) !== marker || !this.resumes()) {
         console.log(`[ZeroSub] not carrying ${agentId} on: it was used or put away meanwhile`);
         return false;
@@ -3497,7 +3655,7 @@ export class Service {
       const at = new Date().toISOString();
       const base = { family, toFamily: null, toProvider: null, at };
       if (!handOff) {
-        const failure = await paseo.agents.ref(agentId).send(this.prefs.continuePrompt).then(() => null, (error: unknown) => ({ error }));
+        const failure = await this.sendFollowUp(paseo, agentId).then(() => null, (error: unknown) => ({ error }));
         if (failure) {
           return this.resumeFailed(paseo, agentId, wait, failure.error, { ...base, from: target.label, to: target.label }, (message) =>
             `ZeroSub couldn't send it the follow-up: ${message}. Write to it to carry on.`);
@@ -3565,11 +3723,17 @@ export class Service {
     return false;
   }
 
-  /** Puts a wait taken for a follow-up that didn't go out back, unless a later stop has replaced it meanwhile. */
+  /**
+   * Puts a wait taken for a follow-up that didn't go out back, unless a later stop has replaced it
+   * meanwhile. One refused over a quota maximum goes back with that refusal, as never sent after a
+   * restart too (see `usedSince`).
+   */
   private async restoreWait(agentId: string, wait: Wait): Promise<void> {
     if (!this.resumes()) return;
+    const own = this.promptRefusals.get(agentId)?.own ?? 0;
+    const kept = own >= Date.parse(wait.stoppedAt) ? { ...wait, refusedAt: new Date(own).toISOString() } : wait;
     await this.store.update((draft) => {
-      draft.waits[agentId] ??= wait;
+      draft.waits[agentId] ??= kept;
     });
   }
 
@@ -5167,18 +5331,22 @@ export class Service {
    * agents another move has and leaves ones in use a moment ago for later; with `expected`, it only
    * makes the moves it decided on, since whatever changed under it is for its next pass. `summary`
    * fills in as agents move, with the ones still to go in `pending`, for an answer that can't wait.
+   *
+   * With `reach`, an agent moves on the connection it gives, and one it gives none for is left out:
+   * asked right before each move, so what's left once the caller's connection closes is for
+   * alignment, or with `ahead`, for every agent first, for moves alignment doesn't make.
    */
   private async reconcile(
     paseo: PaseoApi,
     reason: SwitchRow["reason"] | null,
     agentIds?: readonly string[],
     fromLabels: ReadonlyMap<string, string> = new Map(),
-    options: { summary?: ReopenSummary; background?: boolean; expected?: ReadonlyMap<string, string> } = {},
+    options: { summary?: ReopenSummary; background?: boolean; expected?: ReadonlyMap<string, string>; reach?: Reach; ahead?: boolean } = {},
   ): Promise<ReopenSummary> {
     const summary = options.summary ?? emptySummary();
     const families = await this.families.resolve(paseo);
     const initial = await this.store.read();
-    const due: Array<{ agentId: string; family: Family }> = [];
+    let due: Array<{ agentId: string; family: Family }> = [];
     for (const agent of await this.liveAgents(paseo, agentIds)) {
       const family = familyOf(initial, families, agent);
       if (!family) continue;
@@ -5186,6 +5354,13 @@ export class Service {
       const current = this.runningOn(initial, agent.id, family);
       const target = this.targetFor(initial, agent.id, family, current);
       if (target && target !== current && (current || this.onFolderLogin(initial, agent.id))) due.push({ agentId: agent.id, family });
+    }
+    // Looked up while the caller's connection is open: once it has closed, no agent passes any more.
+    const reached = new Map<string, PaseoApi | null>();
+    const { reach } = options;
+    if (reach && options.ahead) {
+      await Promise.all(due.map(async ({ agentId }) => reached.set(agentId, await reach(agentId))));
+      due = due.filter(({ agentId }) => reached.get(agentId));
     }
     summary.pending.push(...due.map(({ agentId }) => agentId));
     for (const { agentId, family } of due) {
@@ -5198,6 +5373,8 @@ export class Service {
         // Moved, or no longer wanted, meanwhile.
         if (!target || target === current || (!current && !this.onFolderLogin(state, agentId))) continue;
         if (options.expected && options.expected.get(agentId) !== target) continue;
+        const on = reach ? (reached.get(agentId) ?? (await reach(agentId))) : paseo;
+        if (!on) continue;
         const why = reason ?? this.driftReason(state, agentId, current, target, Date.now());
         const row: SwitchRow = {
           family,
@@ -5213,7 +5390,7 @@ export class Service {
           detail: null,
           at: new Date().toISOString(),
         };
-        const result = await this.reopenAgent(paseo, agentId, { row, background: options.background });
+        const result = await this.reopenAgent(on, agentId, { row, background: options.background });
         if (result.outcome === "reopened") summary.reopened.push(agentId);
         else if (result.outcome === "deferred") summary.deferred.push(agentId);
         else if (result.outcome === "failed") summary.failed.push({ agentId, error: result.error });
@@ -5226,7 +5403,7 @@ export class Service {
           this.alignedAt.set(agentId, { accountId: target, at: Date.now(), noted: true });
           if (noted) continue;
         }
-        await this.noteOutcome(paseo, agentId, row, result);
+        await this.noteOutcome(on, agentId, row, result);
       } finally {
         release?.();
         const index = summary.pending.indexOf(agentId);
@@ -5599,7 +5776,8 @@ export class Service {
         void this.ensureFamily("antigravity").catch(() => undefined);
       }
     }
-    void this.prune(paseo).catch(() => undefined);
+    // Not on the caller's connection, which may close before it's done.
+    void this.prune(this.paseo ?? paseo).catch(() => undefined);
     const state = await this.store.read();
     const families = await this.families.resolve(paseo);
     const agents = await this.cachedAgents(paseo);
@@ -5637,7 +5815,7 @@ export class Service {
         allowLimited: binding?.allowLimited === true && binding.accountId === accountId,
         // Rows in its timeline stay as written: this says whether the wait still stands, one whose
         // agent was written to since included, before an upkeep finds that out.
-        ...(wait && this.resumes() && !this.usedSince(agent.id, agent, Date.parse(wait.stoppedAt)) ? { continuesLater: true } : {}),
+        ...(wait && this.resumes() && !this.usedSince(agent.id, agent, wait) ? { continuesLater: true } : {}),
         // Named, or being named as its session opened: the list read here may be from before that.
         inComposer: agent.named === true || (agent.named === false && this.naming.has(agent.id) && !this.unnamed.has(agent.id)),
         ...(agent.workspaceId ? { workspaceId: agent.workspaceId } : {}),
@@ -5862,8 +6040,14 @@ export class Service {
     if (!known || known.toLowerCase() === "default") this.agentModels.set(agentId, scope);
   }
 
+  /**
+   * The open agents, read again after `AGENT_LIST_MS`. Paseo 0.23 and later list a caller only the
+   * agents in its scope, so the list kept is the plugin's own, and a caller's is read each time. On an
+   * older Paseo every connection is the plugin's.
+   */
   private cachedAgents(paseo: PaseoApi): Promise<AgentInfo[]> {
-    if (this.agentCache && Date.now() - this.agentCache.at < AGENT_LIST_MS) return this.agentCache.agents;
+    const kept = !this.own || paseo === this.own;
+    if (kept && this.agentCache && Date.now() - this.agentCache.at < AGENT_LIST_MS) return this.agentCache.agents;
     const agents = listAgents(paseo, false).then((result) => {
       for (const agent of result.agents) {
         this.agentModes.set(agent.id, agent.modeId);
@@ -5871,6 +6055,7 @@ export class Service {
       }
       return result.agents;
     });
+    if (!kept) return agents;
     this.agentCache = { at: Date.now(), agents };
     agents.catch(() => {
       this.agentCache = null;
@@ -5943,7 +6128,7 @@ export class Service {
   }
 
   /** Makes an account the default. Moving agents can outlast the RPC: see `answerBy`. */
-  async setDefault(paseo: PaseoApi, accountId: string): Promise<ReopenSummary> {
+  async setDefault(paseo: PaseoApi, accountId: string, permissions?: readonly string[]): Promise<ReopenSummary> {
     const replyBy = Date.now() + REPLY_WAIT_MS;
     this.attach(paseo);
     const account = findAccount(await this.store.read(), accountId);
@@ -5983,7 +6168,9 @@ export class Service {
     }
     if (agentIds?.length === 0) return emptySummary();
     const summary = emptySummary();
-    return this.answerBy(replyBy, this.reconcile(paseo, "default", agentIds, undefined, { summary }), summary);
+    // Nothing else finishes these moves: alignment leaves agents on an account that still works.
+    const options = { summary, reach: this.reach(paseo, permissions), ahead: true };
+    return this.answerBy(replyBy, this.reconcile(paseo, "default", agentIds, undefined, options), summary);
   }
 
   /**
@@ -5992,7 +6179,7 @@ export class Service {
    * and return when it's enabled again. ChatGPT conversations can't change accounts, so the ones
    * already on it stay there; `stayed` counts them.
    */
-  async setAccountEnabled(paseo: PaseoApi, accountId: string, enabled: boolean): Promise<ReopenSummary & { stayed: number }> {
+  async setAccountEnabled(paseo: PaseoApi, accountId: string, enabled: boolean, permissions?: readonly string[]): Promise<ReopenSummary & { stayed: number }> {
     const replyBy = Date.now() + REPLY_WAIT_MS;
     this.attach(paseo);
     const state = await this.store.read();
@@ -6046,7 +6233,9 @@ export class Service {
       ).length;
     }
     const summary = emptySummary();
-    const moved = await this.answerBy(replyBy, this.reconcile(paseo, enabled ? "enabled" : "disabled", undefined, undefined, { summary }), summary);
+    // Alignment moves agents off a disabled account by itself, but none back to an enabled one.
+    const options = { summary, reach: this.reach(paseo, permissions), ahead: enabled };
+    const moved = await this.answerBy(replyBy, this.reconcile(paseo, enabled ? "enabled" : "disabled", undefined, undefined, options), summary);
     return { ...moved, stayed };
   }
 
@@ -6156,7 +6345,7 @@ export class Service {
     paseo: PaseoApi,
     agentId: string,
     accountId: string | null,
-    options: { allowLimited?: boolean } = {},
+    options: { allowLimited?: boolean; permissions?: readonly string[] } = {},
   ): Promise<ReopenSummary> {
     const replyBy = Date.now() + REPLY_WAIT_MS;
     const allowLimited = options.allowLimited === true;
@@ -6193,7 +6382,13 @@ export class Service {
       if (this.atQuotaCeiling(state, target.id, now, model)) throw new Error(`${target.label} reached its quota maximum. Raise it in Accounts or pick another account.`);
       const scope = Object.entries(target.modelLimits).find(([name, limit]) => Date.parse(limit.until) > now && scopeCoversModel(name, model))?.[0];
       if (scope && !allowLimited) throw new Error(limitedModelPick(target.label, scope));
+    } else if (accountId && this.promptHook && this.atQuotaCeiling(state, target.id, Date.now(), await this.modelOf(paseo, agentId))) {
+      // With switching off, a maximum refuses prompts instead (see `checkPromptQuota`): every one
+      // there would be refused, a ChatGPT hand-off's to its new tab too.
+      throw new Error(`${target.label} reached its quota maximum. Raise it in Accounts or pick another account.`);
     }
+    const on = await this.reach(paseo, options.permissions)(agentId);
+    if (!on) throw new Error("Your Paseo account isn't allowed to change this agent.");
     // Someone picked its account (or pinned it past the limit): it's theirs to carry on now, not
     // ZeroSub's once an account has room (see `resumeWaiting`).
     await this.forgetWait(agentId);
@@ -6210,8 +6405,8 @@ export class Service {
         const from = findAccount(state, current)?.label ?? null;
         const handoff = this.withSwitch(agentId, async (): Promise<ReopenSummary> => {
           const original = findAccount(state, current);
-          if (family === "antigravity" && original && await this.switchAntigravityInPlace(paseo, agentId, original, target, "user")) {
-            await this.appendRow(paseo, agentId, {
+          if (family === "antigravity" && original && await this.switchAntigravityInPlace(on, agentId, original, target, "user")) {
+            await this.appendRow(on, agentId, {
               family, from, to: target.label, reason: "manual", resetsAt: null,
               continued: false, continuedIn: null, toFamily: null, toProvider: null,
               outcome: "switched", sameConversation: true, detail: null, at: new Date().toISOString(),
@@ -6219,14 +6414,14 @@ export class Service {
             return { ...emptySummary(), reopened: [agentId] };
           }
           const continuation = await this.continueElsewhere(
-            paseo,
+            on,
             agentId,
             target,
             `you moved the work to your ${FAMILY_LABEL[family]} account "${target.label}"`,
             undefined,
             "user",
           );
-          await this.appendRow(paseo, agentId, {
+          await this.appendRow(on, agentId, {
             family,
             from,
             to: target.label,
@@ -6246,7 +6441,7 @@ export class Service {
         // Creating the other tab outlasts the RPC: it finishes in the background, and says if it can't.
         handoff.catch(async (error: unknown) => {
           log(`could not continue ${agentId} on ${target.label}`, error);
-          await this.appendRow(paseo, agentId, {
+          await this.appendRow(on, agentId, {
             family,
             from,
             to: target.label,
@@ -6276,7 +6471,7 @@ export class Service {
       } else delete draft.bindings[agentId];
     });
     const summary = emptySummary();
-    return this.answerBy(replyBy, this.reconcile(paseo, "manual", [agentId], undefined, { summary }), summary);
+    return this.answerBy(replyBy, this.reconcile(on, "manual", [agentId], undefined, { summary }), summary);
   }
 
   async setQuotaCeiling(accountId: string, windowId: string, percent: number): Promise<void> {
@@ -6373,7 +6568,7 @@ export class Service {
     paseo: PaseoApi,
     agentId: string,
     accountId: string,
-    options: { stopBackgroundWork?: boolean } = {},
+    options: { stopBackgroundWork?: boolean; permissions?: readonly string[] } = {},
   ): Promise<MoveBeforeLimitReply> {
     const replyBy = Date.now() + REPLY_WAIT_MS;
     this.attach(paseo);
@@ -6389,6 +6584,8 @@ export class Service {
     if (!this.prefs.autoSwitch) return reply("refused", "auto_switch_off", "Automatic switching is off.");
     const info = await agentInfo(paseo, agentId);
     if (!info || info.archived || info.status === "closed") return reply("refused", "not_open", "The agent isn't open.");
+    const on = await this.reach(paseo, options.permissions)(agentId);
+    if (!on) return reply("refused", "not_allowed", "The caller isn't allowed to change this agent.");
     const family = (await this.families.resolve(paseo))[info.provider];
     if (!family || !this.adapters[family].portable) return reply("refused", "unsupported_provider", "This agent's conversation can't change accounts in place.");
     const state = await this.store.read();
@@ -6483,15 +6680,15 @@ export class Service {
       const move = (async (): Promise<MoveBeforeLimitReply> => {
         try {
           // Background work was dealt with above; a turn that starts now still holds the reload back.
-          const result = await this.reopenAgent(paseo, agentId, { unattended: !stopWork });
+          const result = await this.reopenAgent(on, agentId, { unattended: !stopWork });
           const after = await this.store.read();
           liveOn = this.runningOn(after, agentId, family) ?? liveOn;
           if (result.outcome === "deferred") {
             // Nothing is left waiting: the caller asks again.
             if (!hadDeferred) this.deferred.delete(agentId);
             await restore();
-            const latest = await agentInfo(paseo, agentId);
-            const left = latest && !busy(latest) ? await this.workingInBackground(paseo, latest) : null;
+            const latest = await agentInfo(on, agentId);
+            const left = latest && !busy(latest) ? await this.workingInBackground(on, latest) : null;
             return left ? waitWork(left.jobs, stopped) : waitTurn(stopped);
           }
           if (result.outcome === "reopened" && liveOn === current) {
@@ -6505,7 +6702,7 @@ export class Service {
             this.notePlacement(liveOn ?? target.id, Date.now());
             // The plugin that moved it carries it on, so ZeroSub doesn't as well (see `resumeWaiting`).
             await this.forgetWait(agentId);
-            await this.appendRow(paseo, agentId, await this.landed(row, agentId));
+            await this.appendRow(on, agentId, await this.landed(row, agentId));
             if (liveOn === target.id) return reply("moved", null, null, { stopped: ended });
             const there = findAccount(after, liveOn)?.label ?? liveOn;
             return reply("refused", "landed_elsewhere", `It reopened on ${there ?? "another account"} instead: ${target.label} couldn't take it by then.`, { stopped: ended });
@@ -6514,7 +6711,7 @@ export class Service {
             // The reload may yet open: the binding stays, and the row says the move is still to come.
             // The plugin that moved it carries it on then, as one that landed (see above).
             await this.forgetWait(agentId);
-            await this.noteOutcome(paseo, agentId, row, result);
+            await this.noteOutcome(on, agentId, row, result);
             return reply("pending", null, "The reload is taking a while. The agent's timeline and zerosub.state say where it lands.", { stopped: ended });
           }
           await restore();
@@ -6658,6 +6855,7 @@ export class Service {
     accountId: string,
     signOut = false,
     archive: readonly string[] = [],
+    permissions?: readonly string[],
   ): Promise<{ affected: number; moves: ReopenSummary; archived: number }> {
     const replyBy = Date.now() + REPLY_WAIT_MS;
     this.attach(paseo);
@@ -6725,8 +6923,10 @@ export class Service {
     // Idle agents move now and busy ones after their turn. The home is signed out and deleted by the
     // cleanup pass only once nothing runs on it any more.
     const summary = emptySummary();
-    const moves = await this.answerBy(replyBy, this.reconcile(paseo, "removed", affected, new Map([[account.id, account.label]]), { summary }), summary);
-    void this.cleanUpHomes(paseo).catch((error: unknown) => log("cleanup failed", error));
+    const options = { summary, reach: this.reach(paseo, permissions) };
+    const moves = await this.answerBy(replyBy, this.reconcile(paseo, "removed", affected, new Map([[account.id, account.label]]), options), summary);
+    // Not on the caller's connection, which may close before it's done.
+    void this.cleanUpHomes(this.paseo ?? paseo).catch((error: unknown) => log("cleanup failed", error));
     return { affected: affected.length, moves, archived: archived.length };
   }
 
@@ -7819,7 +8019,8 @@ export class Service {
    * placements that would hold them elsewhere and move now (busy ones after their turn); an account
    * chosen for an agent, and a ChatGPT thread's own account, stay.
    */
-  async setProjects(paseo: PaseoApi, accountId: string, projectIds: readonly string[]): Promise<ReopenSummary> {
+  async setProjects(paseo: PaseoApi, accountId: string, projectIds: readonly string[], permissions?: readonly string[]): Promise<ReopenSummary> {
+    const replyBy = Date.now() + REPLY_WAIT_MS;
     this.attach(paseo);
     const account = findAccount(await this.store.read(), accountId);
     if (!account) throw new Error("That account no longer exists.");
@@ -7853,7 +8054,9 @@ export class Service {
         if (touched.has(projectId) || offReserved) delete draft.bindings[agentId];
       }
     });
-    return this.reconcile(paseo, "project");
+    const summary = emptySummary();
+    const options = { summary, reach: this.reach(paseo, permissions), ahead: true };
+    return this.answerBy(replyBy, this.reconcile(paseo, "project", undefined, undefined, options), summary);
   }
 
   // ------------------------------------------------------------------ RPC: sign-in
@@ -8479,6 +8682,7 @@ function toAgentInfo(agent: AgentSnapshot): AgentInfo {
     modeId: agent.currentModeId ?? null,
     named: metadata ? metadata[AGENT_METADATA_KEY] === agent.id : null,
     model: agent.model ?? agent.runtimeInfo?.model ?? null,
+    promptModel: agent.runtimeInfo?.model ?? agent.model ?? null,
     codexSpeed: { metadata, controls, options },
   };
 }
@@ -8590,6 +8794,33 @@ function deadline<T>(task: Promise<T>, ms: number, message: string): Promise<T> 
 
 function log(message: string, error: unknown): void {
   console.error(`[ZeroSub] ${message}`, describe(error));
+}
+
+/**
+ * A page of an agent's timeline without ZeroSub's refusals over a quota maximum, nor the follow-ups
+ * of its own they refused. Paseo keeps a refused prompt as the user's message, followed by the
+ * refusal as an error, though it never reached the agent: after ZeroSub's own follow-up, the agent's
+ * last turn is still the one before it. Anyone else's refused prompt stays: someone wrote to the
+ * agent since. Paseo reads two errors in a row as one row, so only the refusal's part of one goes.
+ */
+function withoutRefusedFollowUps(items: readonly AgentTimelineItem[], followUp: string): AgentTimelineItem[] {
+  const kept: AgentTimelineItem[] = [];
+  for (const item of items) {
+    const parts = item.type === "assistant_message" && item.text.startsWith("[System Error]") ? item.text.split(/(?=\[System Error\])/) : [];
+    const rest = parts.filter((part) => !REFUSED_OVER_MAXIMUM.test(part));
+    if (item.type !== "assistant_message" || rest.length === parts.length) {
+      kept.push(item);
+      continue;
+    }
+    if (REFUSED_OVER_MAXIMUM.test(parts[0]!)) {
+      // The prompt it refused is the row before it, unless a plugin's note came in between.
+      const prompt = kept.findLastIndex((row) => row.type !== "plugin");
+      const row = kept[prompt];
+      if (row?.type === "user_message" && row.text.trim() === followUp.trim()) kept.splice(prompt, 1);
+    }
+    if (rest.length > 0) kept.push({ ...item, text: rest.join("") });
+  }
+  return kept;
 }
 
 export function describe(error: unknown): string {

@@ -1,5 +1,5 @@
-import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
-import { AgentChanges } from "./server/agent-changes";
+import type { PluginHandlerContext, PluginHookContext, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
+import { ChangesByCaller } from "./server/agent-changes";
 import { AntigravityAdapter } from "./server/antigravity";
 import { ClaudeAdapter } from "./server/claude";
 import { CodexAdapter } from "./server/codex";
@@ -63,6 +63,7 @@ export default function contribute(server: PluginServerContext) {
     antigravity: new AntigravityAdapter(),
     muse: new MuseAdapter(),
   });
+  useOwnConnection(server, service);
 
   const settings = server.registerSettings(preferences);
   const applySettings = (state: PluginSettingsState<typeof preferences.schema>) => {
@@ -108,6 +109,8 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
+  checkPrompts(server, service);
+
   server.on("agent.turn_started", (event, context) => {
     void service.onTurnStarted(event.agent, context).catch(() => undefined);
   });
@@ -136,9 +139,9 @@ export default function contribute(server: PluginServerContext) {
     console.error("[ZeroSub] this Paseo doesn't report closed agents", describe(error));
   }
 
-  const changes = new AgentChanges();
-  server.handle(getState, async ({ refreshUsage, accountId, agentsSince }, { paseo }) =>
-    changes.answer(await service.view(paseo, refreshUsage, accountId), agentsSince));
+  const changes = new ChangesByCaller();
+  server.handle(getState, async ({ refreshUsage, accountId, agentsSince }, context) =>
+    changes.answer(callerOf(context), await service.view(context.paseo, refreshUsage, accountId), agentsSince));
   server.handle(startLogin, ({ family, method, accountId, proxy, shareSessions, scope }) => service.startLogin(family, method, accountId, proxy, shareSessions, scope));
   server.handle(submitLoginCode, ({ loginId, code }) => service.submitCode(loginId, code));
   server.handle(cancelLogin, ({ loginId }) => service.cancelLogin(loginId));
@@ -162,26 +165,27 @@ export default function contribute(server: PluginServerContext) {
     await service.rename(accountId, label);
     return { ok: true as const };
   });
-  server.handle(removeAccount, async ({ accountId, signOut, archive }, { paseo }) => {
-    const { affected, moves, archived } = await service.remove(paseo, accountId, signOut === true, archive ?? []);
+  server.handle(removeAccount, async ({ accountId, signOut, archive }, context) => {
+    const { affected, moves, archived } = await service.remove(context.paseo, accountId, signOut === true, archive ?? [], permissionsOf(context));
     return { ok: true as const, movedAgents: affected, moves, archived };
   });
   server.handle(heldConversations, async ({ accountId }, { paseo }) => ({ conversations: await service.heldConversations(paseo, accountId) }));
   server.handle(setNextAgentAccount, ({ accountId, enabled }) => service.setNextAgent(accountId, enabled));
-  server.handle(setDefaultAccount, ({ accountId }, { paseo }) => service.setDefault(paseo, accountId));
+  server.handle(setDefaultAccount, ({ accountId }, context) => service.setDefault(context.paseo, accountId, permissionsOf(context)));
   server.handle(clearAccountLimit, async ({ accountId }) => {
     await service.clearLimit(accountId);
     return { ok: true as const };
   });
-  server.handle(redeemReset, ({ accountId, agentId }, { paseo }) => service.redeem(paseo, accountId, agentId));
-  server.handle(setAgentAccount, ({ agentId, accountId, allowLimited }, { paseo }) =>
-    service.setAgentAccount(paseo, agentId, accountId, { allowLimited: allowLimited === true }),
+  server.handle(redeemReset, ({ accountId, agentId }, context) => service.redeem(context.paseo, accountId, agentId, permissionsOf(context)));
+  server.handle(setAgentAccount, ({ agentId, accountId, allowLimited }, context) =>
+    service.setAgentAccount(context.paseo, agentId, accountId, { allowLimited: allowLimited === true, permissions: permissionsOf(context) }),
   );
-  server.handle(moveBeforeLimit, ({ agentId, accountId, stopBackgroundWork }, { paseo }) => service.moveBeforeLimit(paseo, agentId, accountId, { stopBackgroundWork }));
+  server.handle(moveBeforeLimit, ({ agentId, accountId, stopBackgroundWork }, context) =>
+    service.moveBeforeLimit(context.paseo, agentId, accountId, { stopBackgroundWork, permissions: permissionsOf(context) }));
   server.handle(forkAgent, ({ agentId, destination }, { paseo }) => service.forkAgent(paseo, agentId, destination));
-  server.handle(setAccountEnabled, ({ accountId, enabled }, { paseo }) => service.setAccountEnabled(paseo, accountId, enabled));
+  server.handle(setAccountEnabled, ({ accountId, enabled }, context) => service.setAccountEnabled(context.paseo, accountId, enabled, permissionsOf(context)));
   server.handle(listProjects, async (_input, { paseo }) => ({ projects: await service.listProjects(paseo) }));
-  server.handle(setAccountProjects, ({ accountId, projectIds }, { paseo }) => service.setProjects(paseo, accountId, projectIds));
+  server.handle(setAccountProjects, ({ accountId, projectIds }, context) => service.setProjects(context.paseo, accountId, projectIds, permissionsOf(context)));
   server.handle(addApiAccount, async (input) => ({ accountId: await service.addApiAccount(input) }));
   server.handle(updateApiAccount, async ({ accountId, ...input }) => {
     await service.updateApiAccount(accountId, input);
@@ -203,4 +207,52 @@ export default function contribute(server: PluginServerContext) {
     stopSettings();
     await service.stop();
   };
+}
+
+/** What the caller of an RPC may do in Paseo, which 0.23 and later say; the SDK's types don't list it yet. */
+export function permissionsOf(context: object): readonly string[] | undefined {
+  return (context as { account?: { permissions?: readonly string[] } }).account?.permissions;
+}
+
+/**
+ * Gives background work the plugin's own connection, which Paseo 0.23 and later have. The SDK's types
+ * ZeroSub builds with don't list it yet; an older Paseo has none, and there every handler gets a
+ * connection that lasts.
+ */
+export function useOwnConnection(server: PluginServerContext, service: Pick<Service, "useOwnConnection">): void {
+  const { paseo } = server as PluginServerContext & { paseo?: PluginHookContext["paseo"] };
+  if (paseo) service.useOwnConnection(paseo);
+}
+
+/**
+ * Has Paseo check each prompt against the quota maximums before it goes out. Older daemons don't
+ * expose pre-send admission (getpaseo/paseo#10747): routing stays available on those hosts, and
+ * nothing a host does here keeps ZeroSub from loading.
+ */
+export function checkPrompts(server: PluginServerContext, service: Pick<Service, "checkPromptQuota" | "checksPrompts">): void {
+  const promptHooks = server as PluginServerContext & {
+    addHook?: (
+      name: "agent.prompt.before",
+      handler: (input: { request: Parameters<Service["checkPromptQuota"]>[0] }, context: PluginHookContext) => Promise<void>,
+    ) => () => void;
+  };
+  try {
+    if (promptHooks.addHook) {
+      promptHooks.addHook("agent.prompt.before", ({ request }, context) => service.checkPromptQuota(request, context));
+      service.checksPrompts();
+    }
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== "Unknown lifecycle hook: agent.prompt.before") {
+      console.error("[ZeroSub] this Paseo can't check prompts against quota maximums", describe(error));
+    }
+  }
+}
+
+/**
+ * Who calls an RPC, down to the session, whose scope can be narrower than its account's. Paseo 0.23
+ * and later say, though the SDK's types don't list it yet; an older one shows everyone the same agents.
+ */
+export function callerOf(context: PluginHandlerContext): string {
+  const { account, origin } = context as PluginHandlerContext & { account?: { id?: string }; origin?: { sessionId?: string } };
+  return JSON.stringify([account?.id ?? null, origin?.sessionId ?? null]);
 }
