@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, rename, rm, utimes } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, symlink, unlink, utimes } from "node:fs/promises";
 import { isIPv4, type Socket } from "node:net";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import type { ApiSummary, UsageWindow } from "../shared/model";
 import { ProgressEmitter, spawnEnv, type EnvPatch, type FamilyAdapter, type Identity, type LoginHandle, type ProxyState, type TurnEvent, type RedeemReply, type UsageRead } from "./adapter";
@@ -11,49 +11,69 @@ import { antigravityBinary } from "./binaries";
 import { ANTIGRAVITY_AUTH_ENV } from "./families";
 import { normalizeBaseUrl, stillWanted, withHome, type ApiConfig } from "./homes";
 import { detectAntigravityLimit } from "./limits";
-import { readJson, writeJsonAtomic } from "./json-file";
+import { readJson, renameAtomic, writeJsonAtomic } from "./json-file";
 import { firstUrl, run, stripAnsi } from "./process";
 import { bypassesProxy, noProxyFromEnv, NO_PROXY_KEYS, openTunnel, PROXY_KEYS, proxyFromEnv, withRequiredNoProxy, withoutDomains } from "./proxy";
 
-const unsupported = "Isolated Antigravity accounts are supported on Linux.";
+const unsupported = "Isolated Antigravity accounts are supported on Linux and Windows.";
 const signInPrompt = /please sign in|authentication required|not signed in/i;
 const invalidGrant = /oauth2:\s*["']invalid_grant["']/i;
 /** Where agy renews a sign-in. */
 const tokenHost = "oauth2.googleapis.com";
+
+function supportedPlatform(): boolean {
+  return process.platform === "linux" || process.platform === "win32";
+}
+
+function homeDir(env: NodeJS.ProcessEnv): string {
+  return (process.platform === "win32" ? env.USERPROFILE || env.HOME : env.HOME) || homedir();
+}
 
 function forcesTokenFile(env: NodeJS.ProcessEnv): boolean {
   const flag = env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE?.trim().toLowerCase();
   return flag === "1" || flag === "true";
 }
 
-/** agy uses its file when told to, in SSH sessions, and on Linux hosts without a D-Bus session bus. */
+/** agy uses its file when told to, and on Linux in SSH sessions or without a D-Bus session bus. */
 function usesTokenFile(env: NodeJS.ProcessEnv): boolean {
+  if (process.platform === "win32") return forcesTokenFile(env);
   return forcesTokenFile(env) || Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY) || !env.DBUS_SESSION_BUS_ADDRESS;
 }
 
-function tokenFile(env: NodeJS.ProcessEnv): string {
-  return join(env.HOME || homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token");
+function tokenFiles(env: NodeJS.ProcessEnv): string[] {
+  const configDir = join(homeDir(env), ".gemini", "antigravity-cli");
+  return [join(configDir, "antigravity-oauth-token-unified"), join(configDir, "antigravity-oauth-token")];
 }
 
 /** A failed lookup leaves the presence of a sign-in unknown. */
 async function signInStoreIsEmpty(env: NodeJS.ProcessEnv, isolated: boolean): Promise<boolean> {
-  try {
-    await lstat(tokenFile(env));
-    return false;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+  for (const file of tokenFiles(env)) {
+    try {
+      await lstat(file);
+      return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+    }
   }
   if (isolated || usesTokenFile(env)) return true;
+  if (process.platform === "win32") {
+    // cmdkey /list reports stored credential targets without reading secrets.
+    const result = await run("cmdkey", ["/list"], { env, timeoutMs: 3_000 });
+    return result.code === 0 && !result.timedOut && !/(?:^|[=\s])gemini:antigravity(?:-unified)?(?![\w-])/i.test(result.stdout);
+  }
   // The CLI login can fall back between the file and desktop keyring.
   // SearchItems reports locked entries as well, without unlocking the keyring or reading secrets.
-  const result = await run("gdbus", [
-    "call", "--session", "--dest", "org.freedesktop.secrets", "--object-path", "/org/freedesktop/secrets",
-    "--method", "org.freedesktop.Secret.Service.SearchItems", "{'service': 'gemini', 'username': 'antigravity'}",
-  ], { env: { ...env, LC_ALL: "C" }, timeoutMs: 3_000 });
-  // Without a session bus, or a keyring on it, agy in this environment can't keep a sign-in there either.
-  // LC_ALL=C keeps gdbus's own messages untranslated.
-  if (!result.timedOut && /org\.freedesktop\.DBus\.Error\.ServiceUnknown|^Error connecting:/m.test(result.stderr)) return true;
-  return result.code === 0 && !result.timedOut && result.stdout.trim() === "(@ao [], @ao [])";
+  for (const username of ["antigravity-unified", "antigravity"]) {
+    const result = await run("gdbus", [
+      "call", "--session", "--dest", "org.freedesktop.secrets", "--object-path", "/org/freedesktop/secrets",
+      "--method", "org.freedesktop.Secret.Service.SearchItems", `{'service': 'gemini', 'username': '${username}'}`,
+    ], { env: { ...env, LC_ALL: "C" }, timeoutMs: 3_000 });
+    // Without a session bus, or a keyring on it, agy in this environment can't keep a sign-in there either.
+    // LC_ALL=C keeps gdbus's own messages untranslated.
+    if (!result.timedOut && /org\.freedesktop\.DBus\.Error\.ServiceUnknown|^Error connecting:/m.test(result.stderr)) return true;
+    if (result.code !== 0 || result.timedOut || result.stdout.trim() !== "(@ao [], @ao [])") return false;
+  }
+  return true;
 }
 
 /**
@@ -115,16 +135,26 @@ export function antigravityEmail(raw: string): string | null {
 
 export async function signedInAntigravityEmail(env: NodeJS.ProcessEnv): Promise<string | null> {
   if (ANTIGRAVITY_AUTH_ENV.some((key) => env[key])) return null;
-  const configDir = join(env.HOME || homedir(), ".gemini", "antigravity-cli");
+  const configDir = join(homeDir(env), ".gemini", "antigravity-cli");
   const settings = await readJson(join(configDir, "settings.json")) as { auth?: { type?: unknown }; modelProvider?: unknown } | null | undefined;
   if (settings?.modelProvider || (settings?.auth?.type && settings.auth.type !== "oauth-personal")) return null;
   // With a desktop keyring, a token file may belong to a different Google account.
   if (usesTokenFile(env)) {
-    const token = await readFile(tokenFile(env), "utf8").catch(() => null);
-    return token ? antigravityEmail(token) : null;
+    for (const file of tokenFiles(env)) {
+      const token = await readFile(file, "utf8").catch(() => null);
+      if (token !== null && token.trim() !== "") return antigravityEmail(token);
+    }
+    return null;
   }
-  const secret = await run("secret-tool", ["lookup", "service", "gemini", "username", "antigravity"], { env, timeoutMs: 3_000 });
-  return secret.code === 0 ? antigravityEmail(secret.stdout) : null;
+  // On Windows without forced file storage, agy stores its CLI login in Windows Credential Manager,
+  // whose secret payload ZeroSub does not read (so duplicate-account pausing applies only to file-backed tokens).
+  if (process.platform === "win32") return null;
+  for (const username of ["antigravity-unified", "antigravity"]) {
+    const secret = await run("secret-tool", ["lookup", "service", "gemini", "username", username], { env, timeoutMs: 3_000 });
+    if (secret.code === null || secret.timedOut) return null;
+    if (secret.code === 0 && secret.stdout.trim() !== "") return antigravityEmail(secret.stdout);
+  }
+  return null;
 }
 
 export function parseAntigravityUsage(output: string): UsageWindow[] {
@@ -163,9 +193,63 @@ export function antigravityConversationId(sessionId: string): string | null {
   }
 }
 
+async function loadNodeSqlite(): Promise<typeof import("node:sqlite") | null> {
+  try {
+    return await import("node:sqlite");
+  } catch {
+    return null;
+  }
+}
+
+async function snapshotSqlite(src: string, backup: string): Promise<boolean> {
+  // Prefer Node's built-in node:sqlite (unflagged since Node 22.13 / 24) so in-place switching does
+  // not require an external `sqlite3` CLI, falling back to the CLI when unavailable or busy.
+  const sqlite = await loadNodeSqlite();
+  if (sqlite) {
+    try {
+      const db = new sqlite.DatabaseSync(src, { readOnly: true });
+      try {
+        db.exec("PRAGMA busy_timeout = 1000;");
+        db.prepare("VACUUM INTO ?").run(backup);
+        return true;
+      } finally {
+        db.close();
+      }
+    } catch {
+      await rm(backup, { force: true }).catch(() => undefined);
+    }
+  }
+  const result = await run("sqlite3", ["-readonly", "-cmd", ".timeout 5000", src, `VACUUM INTO '${backup.replaceAll("'", "''")}'`], { timeoutMs: 8_000 });
+  return result.code === 0;
+}
+
+/**
+ * Releases orphaned WAL/SHM sidecars left behind when a previous agy session exited abruptly.
+ * Returns false if any reader, writer, or idle WAL connection currently holds the database open.
+ */
+async function releaseOrphanedWal(dest: string): Promise<boolean> {
+  const sqlite = await loadNodeSqlite();
+  if (sqlite) {
+    try {
+      const db = new sqlite.DatabaseSync(dest);
+      try {
+        db.exec("PRAGMA busy_timeout = 0;");
+        const row = db.prepare("PRAGMA journal_mode = DELETE").get() as { journal_mode?: string } | undefined;
+        return row?.journal_mode?.toLowerCase() === "delete";
+      } finally {
+        db.close();
+      }
+    } catch {
+      return false;
+    }
+  }
+  const result = await run("sqlite3", ["-cmd", ".timeout 0", dest, "PRAGMA journal_mode = DELETE;"], { timeoutMs: 5_000 });
+  return result.code === 0 && !result.timedOut && result.stdout.trim().toLowerCase() === "delete";
+}
+
 /** Snapshot a single conversation without sharing either login's profile. */
 export async function copyAntigravityConversation(id: string, from: string | null, to: string | null): Promise<boolean> {
-  if (process.platform !== "linux" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return false;
+  if (!supportedPlatform() || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return false;
   if ((from ?? homedir()) === (to ?? homedir())) return false;
   const directory = join(to ?? homedir(), ".gemini", "antigravity-cli", "conversations");
   const src = join(from ?? homedir(), ".gemini", "antigravity-cli", "conversations", `${id}.db`);
@@ -174,28 +258,49 @@ export async function copyAntigravityConversation(id: string, from: string | nul
   if (!source?.isFile()) return false;
   const existing = await conversationFile(dest);
   const wal = await conversationFile(src + "-wal");
-  const freshness = Math.max(source.mtimeMs, wal?.mtimeMs ?? 0);
-  if (existing && (!existing.isFile() || existing.mtimeMs > freshness)) return false;
-  if (await conversationInUse(dest)) return false;
+  const freshness = Math.max(source.mtimeMs, wal && wal.size > 0 ? wal.mtimeMs : 0);
+  if (await conversationFile(dest + "-journal")) return false;
+  let destFreshness = 0;
+  if (existing) {
+    const existingWal = await conversationFile(dest + "-wal");
+    destFreshness = Math.max(existing.mtimeMs, existingWal && existingWal.size > 0 ? existingWal.mtimeMs : 0);
+    if (!existing.isFile() || destFreshness > freshness) return false;
+  } else if (await conversationInUse(dest)) {
+    return false;
+  }
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const temporary = await mkdtemp(join(directory, ".zerosub-"));
   try {
     const backup = join(temporary, "conversation.db");
-    const result = await run("sqlite3", ["-readonly", "-cmd", ".timeout 5000", src, `VACUUM INTO '${backup.replaceAll("'", "''")}'`], { timeoutMs: 8_000 });
-    if (result.code !== 0) return false;
+    if (!(await snapshotSqlite(src, backup))) return false;
     await chmod(backup, 0o600);
     await utimes(backup, source.atime, new Date(Math.floor(freshness)));
-    if (await conversationInUse(dest)) return false;
+    if (await conversationFile(dest + "-journal")) return false;
     if (existing) {
-      const latest = await lstat(dest);
-      if (latest.ino !== existing.ino || latest.mtimeMs !== existing.mtimeMs) return false;
-      await rename(backup, dest);
+      const latest = await conversationFile(dest);
+      if (!latest?.isFile() || latest.ino !== existing.ino || latest.mtimeMs !== existing.mtimeMs) return false;
+      let releasedWal = false;
+      if (await conversationInUse(dest)) {
+        if (!(await releaseOrphanedWal(dest))) return false;
+        releasedWal = true;
+        if (await conversationInUse(dest)) {
+          await utimes(dest, existing.atime, new Date(Math.floor(destFreshness))).catch(() => undefined);
+          return false;
+        }
+      }
+      try {
+        await renameAtomic(backup, dest);
+      } catch (error) {
+        if (releasedWal) await utimes(dest, existing.atime, new Date(Math.floor(destFreshness))).catch(() => undefined);
+        throw error;
+      }
     } else {
+      if (await conversationInUse(dest)) return false;
       await link(backup, dest);
     }
     return true;
   } finally {
-    await rm(temporary, { recursive: true, force: true });
+    await rm(temporary, { recursive: true, force: true, maxRetries: 5 }).catch(() => undefined);
   }
 }
 
@@ -215,6 +320,195 @@ async function conversationInUse(path: string): Promise<boolean> {
   return false;
 }
 
+const MAX_DEFAULT_CONFIG_BYTES = 4096;
+
+function normalizePathForCompare(path: string): string {
+  let normalized = path;
+  if (process.platform === "win32") {
+    if (normalized.startsWith("\\\\?\\UNC\\")) normalized = `\\\\${normalized.slice("\\\\?\\UNC\\".length)}`;
+    else if (normalized.startsWith("\\\\?\\")) normalized = normalized.slice("\\\\?\\".length);
+  }
+  const resolved = resolve(normalized);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+async function canonicalPath(path: string): Promise<string> {
+  return normalizePathForCompare(await realpath(path).catch(() => resolve(path)));
+}
+
+async function isUntouchedDefaultAgyConfig(dir: string): Promise<boolean> {
+  const entries = await readdir(dir).catch(() => null);
+  if (!entries) return false;
+  for (const name of entries) {
+    const entryPath = join(dir, name);
+    const info = await lstat(entryPath).catch(() => null);
+    if (!info || info.isSymbolicLink()) return false;
+    if (name === ".migrated") {
+      if (!info.isFile() || info.size !== 0) return false;
+    } else if (name === "mcp_config.json") {
+      if (!info.isFile() || info.size > MAX_DEFAULT_CONFIG_BYTES) return false;
+      const raw = (await readFile(entryPath, "utf8").catch(() => null))?.trim();
+      if (raw === undefined) return false;
+      if (raw !== "") {
+        try {
+          const parsed = JSON.parse(raw) as unknown;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+          const keys = Object.keys(parsed as Record<string, unknown>);
+          if (keys.length === 0) continue;
+          const servers = (parsed as Record<string, unknown>).mcpServers;
+          if (keys.length !== 1 || keys[0] !== "mcpServers" || !servers || typeof servers !== "object" || Array.isArray(servers) || Object.keys(servers as Record<string, unknown>).length !== 0) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+      }
+    } else if (name === "config.json") {
+      if (!info.isFile() || info.size > MAX_DEFAULT_CONFIG_BYTES) return false;
+      const raw = (await readFile(entryPath, "utf8").catch(() => null))?.trim();
+      if (raw === undefined) return false;
+      if (raw !== "") {
+        try {
+          const parsed = JSON.parse(raw) as unknown;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+          const obj = parsed as Record<string, unknown>;
+          const keys = Object.keys(obj);
+          if (keys.length === 0) continue;
+          if (keys.length !== 1 || keys[0] !== "plugins") return false;
+          const plugins = obj.plugins;
+          if (!plugins || typeof plugins !== "object" || Array.isArray(plugins)) return false;
+          const pluginKeys = Object.keys(plugins as Record<string, unknown>);
+          if (pluginKeys.length === 0) continue;
+          const swarm = (plugins as Record<string, unknown>).swarm;
+          if (pluginKeys.length !== 1 || pluginKeys[0] !== "swarm" || !swarm || typeof swarm !== "object" || Array.isArray(swarm)) return false;
+          const swarmObj = swarm as Record<string, unknown>;
+          const swarmKeys = Object.keys(swarmObj);
+          // agy seeds `{"plugins":{"swarm":{"enabled":true}}}` by default; explicit `false` is a user edit.
+          if (swarmKeys.length !== 1 || swarmKeys[0] !== "enabled" || swarmObj.enabled !== true) return false;
+        } catch {
+          return false;
+        }
+      }
+    } else if (name === "plugins" || name === "sidecars" || name === "skills") {
+      if (!info.isDirectory()) return false;
+      const children = await readdir(entryPath).catch(() => null);
+      if (!children || children.length !== 0) return false;
+    } else if (name === "projects") {
+      if (!info.isDirectory()) return false;
+      const children = await readdir(entryPath).catch(() => null);
+      if (!children) return false;
+      for (const child of children) {
+        if (child !== "default-cli-project.json") return false;
+        const projectPath = join(entryPath, child);
+        const projectStat = await lstat(projectPath).catch(() => null);
+        if (!projectStat || projectStat.isSymbolicLink() || !projectStat.isFile() || projectStat.size > MAX_DEFAULT_CONFIG_BYTES) return false;
+        try {
+          const parsed = JSON.parse(await readFile(projectPath, "utf8")) as unknown;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+          const obj = parsed as Record<string, unknown>;
+          const keys = Object.keys(obj).sort();
+          if (keys.join(",") !== "id,name,projectResources") return false;
+          if (obj.id !== "default-cli-project" || obj.name !== "CLI Project") return false;
+          const resources = obj.projectResources;
+          if (!resources || typeof resources !== "object" || Array.isArray(resources) || Object.keys(resources as Record<string, unknown>).length !== 0) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+      }
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function linkSharedDirectory(targetDir: string, linkPath: string, replaceIfDefault?: (dir: string) => Promise<boolean>): Promise<void> {
+  const target = await realpath(targetDir).catch(() => resolve(targetDir));
+  const targetNorm = normalizePathForCompare(target);
+  const current = await lstat(linkPath).catch(() => null);
+  try {
+    if (current) {
+      if (current.isSymbolicLink()) {
+        const raw = await readlink(linkPath).catch(() => null);
+        const resolvedLink = await realpath(linkPath).catch(() => null);
+        if (
+          (raw !== null && normalizePathForCompare(resolve(dirname(linkPath), raw)) === targetNorm) ||
+          (resolvedLink !== null && normalizePathForCompare(resolvedLink) === targetNorm)
+        ) {
+          return;
+        }
+        await unlink(linkPath);
+      } else if (current.isDirectory()) {
+        const currentReal = await realpath(linkPath).catch(() => null);
+        if (currentReal && normalizePathForCompare(currentReal) === targetNorm) return;
+        if (!replaceIfDefault || !(await replaceIfDefault(linkPath))) return;
+        await rm(linkPath, { recursive: true, force: true });
+      } else {
+        return;
+      }
+    }
+    await symlink(target, linkPath, process.platform === "win32" ? "junction" : undefined);
+  } catch (error) {
+    console.warn(`[ZeroSub] could not share ${targetDir} with ${linkPath}`, error instanceof Error ? error.message : error);
+  }
+}
+
+/**
+ * Shares user-level Antigravity customizations (`~/.gemini/config`, holding `mcp_config.json`,
+ * `config.json`, `skills/`, `plugins/`, `hooks.json`, and `projects/`, plus `~/.agents` if present)
+ * into a managed account home while keeping per-account auth and state under `~/.gemini/antigravity-cli`
+ * isolated. On Windows, directory junctions work without Administrator or Developer Mode privileges.
+ */
+export async function syncAntigravitySharedConfig(home: string, mainHome: string = homedir()): Promise<void> {
+  if ((await canonicalPath(home)) === (await canonicalPath(mainHome))) return;
+
+  const mainGemini = join(mainHome, ".gemini");
+  const mainConfig = join(mainGemini, "config");
+  const mainConfigEntry = await lstat(mainConfig).catch(() => null);
+  let mainConfigReady = false;
+  if (mainConfigEntry) {
+    if ((await stat(mainConfig).catch(() => null))?.isDirectory()) {
+      mainConfigReady = true;
+    } else {
+      console.warn(`[ZeroSub] skipping Antigravity config share: ${mainConfig} is not an accessible directory`);
+    }
+  } else {
+    try {
+      await mkdir(mainConfig, { recursive: true, mode: 0o700 });
+      mainConfigReady = true;
+    } catch (error) {
+      console.warn(`[ZeroSub] skipping Antigravity config share: could not create ${mainConfig}`, error instanceof Error ? error.message : error);
+    }
+  }
+
+  if (mainConfigReady) {
+    const homeGemini = join(home, ".gemini");
+    const homeGeminiEntry = await lstat(homeGemini).catch(() => null);
+    if (!homeGeminiEntry) {
+      await mkdir(homeGemini, { recursive: true, mode: 0o700 }).catch((error: unknown) => {
+        console.warn(`[ZeroSub] could not create ${homeGemini}`, error instanceof Error ? error.message : error);
+      });
+    }
+    const homeGeminiAfter = await lstat(homeGemini).catch(() => null);
+    if (homeGeminiAfter && !homeGeminiAfter.isSymbolicLink() && homeGeminiAfter.isDirectory()) {
+      await linkSharedDirectory(mainConfig, join(homeGemini, "config"), isUntouchedDefaultAgyConfig);
+    }
+  }
+
+  const mainAgents = join(mainHome, ".agents");
+  const agentsLink = join(home, ".agents");
+  if ((await stat(mainAgents).catch(() => null))?.isDirectory()) {
+    await linkSharedDirectory(mainAgents, agentsLink);
+  } else {
+    const currentAgents = await lstat(agentsLink).catch(() => null);
+    if (currentAgents?.isSymbolicLink() && !(await stat(agentsLink).catch(() => null))) {
+      await unlink(agentsLink).catch(() => undefined);
+    }
+  }
+}
+
 export class AntigravityAdapter implements FamilyAdapter {
   readonly family = "antigravity" as const;
   readonly portable = false;
@@ -222,9 +516,12 @@ export class AntigravityAdapter implements FamilyAdapter {
 
   async env(home: string | null): Promise<EnvPatch> {
     if (!home) return {};
-    if (process.platform !== "linux") throw new Error(unsupported);
-    // Linux agy uses an account-specific token file in SSH mode instead of the shared desktop keyring.
-    const env: Record<string, string> = { HOME: home, SSH_CONNECTION: "paseo", ...Object.fromEntries(ANTIGRAVITY_AUTH_ENV.map((key) => [key, ""])) };
+    if (!supportedPlatform()) throw new Error(unsupported);
+    // Linux agy uses an account-specific token file in SSH mode; Windows agy uses file storage when
+    // AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 is set and resolves its home directory from USERPROFILE.
+    const env: Record<string, string> = process.platform === "win32"
+      ? { USERPROFILE: home, HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", ...Object.fromEntries(ANTIGRAVITY_AUTH_ENV.map((key) => [key, ""])) }
+      : { HOME: home, SSH_CONNECTION: "paseo", ...Object.fromEntries(ANTIGRAVITY_AUTH_ENV.map((key) => [key, ""])) };
     const gateway = await readGateway(home);
     if (!gateway?.key || !gateway.baseUrl) return env;
     env.AGY_LLM_GATEWAY_URL = gateway.baseUrl;
@@ -249,7 +546,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async setApi(home: string | null, config: ApiConfig, wanted?: () => Promise<boolean>): Promise<void> {
-    if (process.platform !== "linux") throw new Error(unsupported);
+    if (!supportedPlatform()) throw new Error(unsupported);
     if (!home) throw new Error("Add a separate Antigravity account to use a gateway.");
     if (config.keyKind !== "api_key") throw new Error("Enter a gateway API key.");
     const baseUrl = normalizeAntigravityGatewayUrl(config.baseUrl);
@@ -272,7 +569,7 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async setProxy(home: string | null, proxy: string | null, wanted?: () => Promise<boolean>): Promise<void> {
-    if (process.platform !== "linux") throw new Error(unsupported);
+    if (!supportedPlatform()) throw new Error(unsupported);
     if (!home) throw new Error("Set a proxy on an Antigravity gateway account.");
     await withHome(home, async () => {
       await stillWanted(wanted);
@@ -283,16 +580,20 @@ export class AntigravityAdapter implements FamilyAdapter {
   }
 
   async available(): Promise<{ ok: boolean; detail: string | null }> {
-    if (process.platform !== "linux") return { ok: false, detail: unsupported };
+    if (!supportedPlatform()) return { ok: false, detail: unsupported };
     const command = await antigravityBinary();
     const result = await run(command, ["acp", "--help"], { timeoutMs: 10_000 }).catch(() => null);
     const ok = result?.code === 0 && /--login\b/.test(`${result.stdout}\n${result.stderr}`);
     return { ok, detail: ok ? null : "Install an agy version with ACP terminal sign-in (1.5 or later)." };
   }
 
-  async prepareHome(home: string): Promise<void> {
-    if (process.platform !== "linux") throw new Error(unsupported);
-    await mkdir(home, { recursive: true, mode: 0o700 });
+  async prepareHome(home: string, wanted?: () => Promise<boolean>): Promise<void> {
+    if (!supportedPlatform()) throw new Error(unsupported);
+    await withHome(home, async () => {
+      if (wanted && !(await wanted())) return;
+      await mkdir(home, { recursive: true, mode: 0o700 });
+      await syncAntigravitySharedConfig(home);
+    });
   }
 
   async identity(home: string | null): Promise<Identity> {
@@ -359,7 +660,7 @@ export class AntigravityLogin extends ProgressEmitter implements LoginHandle {
 
   constructor(command: string, env: NodeJS.ProcessEnv) {
     super();
-    this.child = spawn(command, ["acp", "--login", "--disable-telemetry"], { env, stdio: ["pipe", "pipe", "pipe"] });
+    this.child = spawn(command, ["acp", "--login", "--disable-telemetry"], { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     let output = "";
     const read = (chunk: string) => {
       output = (output + chunk).slice(-8192);
@@ -370,7 +671,10 @@ export class AntigravityLogin extends ProgressEmitter implements LoginHandle {
     this.child.stderr.setEncoding("utf8").on("data", read);
     this.child.stdin.on("error", () => undefined);
     this.finished = new Promise((resolve) => {
-      this.child.once("error", () => resolve({ ok: false, message: "Could not start Antigravity sign-in." }));
+      this.child.once("error", () => {
+        this.ended = true;
+        resolve({ ok: false, message: "Could not start Antigravity sign-in." });
+      });
       this.child.once("close", (code) => {
         this.ended = true;
         resolve({ ok: code === 0, message: code === 0 ? null : "Antigravity sign-in did not finish. Start again for a fresh link." });

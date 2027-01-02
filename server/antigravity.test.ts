@@ -1,6 +1,6 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
@@ -8,9 +8,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { shownFamilies } from "../shared/model";
 import { preferences } from "../shared/preferences";
 import { missingAdapter, type Identity } from "./adapter";
-import { AntigravityAdapter, AntigravityLogin, antigravityConversationId, antigravityEmail, copyAntigravityConversation, parseAntigravityUsage, signedInAntigravityEmail } from "./antigravity";
+import { AntigravityAdapter, AntigravityLogin, antigravityConversationId, antigravityEmail, copyAntigravityConversation, parseAntigravityUsage, signedInAntigravityEmail, syncAntigravitySharedConfig } from "./antigravity";
 import { antigravityBinary } from "./binaries";
 import { acpCommand, familiesFromConfig } from "./families";
+import { removeHome } from "./homes";
 import { detectAntigravityLimit } from "./limits";
 import { run } from "./process";
 import { openTunnel } from "./proxy";
@@ -35,13 +36,15 @@ function googleAnswers(answers: boolean): void {
   });
 }
 
-describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () => {
+const supported = process.platform === "linux" || process.platform === "win32";
+
+describe.skipIf(!supported)("Antigravity identity checks", () => {
   const prompt = "Error: Please sign in to view available models. Launch the CLI without arguments to sign in.";
   const failure = { code: 1, stdout: "", stderr: prompt, timedOut: false };
 
   beforeEach(() => googleAnswers(false));
 
-  it("only takes the sign-in prompt as signed out when the SSH token file is absent or Google answers", async () => {
+  it("only takes the sign-in prompt as signed out when the token file is absent or Google answers", async () => {
     vi.mocked(antigravityBinary).mockResolvedValue("agy");
     vi.mocked(run).mockResolvedValue(failure);
     const adapter = new AntigravityAdapter();
@@ -50,7 +53,7 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
       await expect(adapter.identity(home)).resolves.toMatchObject({ signedIn: false });
       const directory = join(home, ".gemini", "antigravity-cli");
       await mkdir(directory, { recursive: true });
-      await writeFile(join(directory, "antigravity-oauth-token"), JSON.stringify({
+      await writeFile(join(directory, "antigravity-oauth-token-unified"), JSON.stringify({
         auth_method: "consumer",
         token: { refresh_token: "fixture", expiry: "2000-01-01T00:00:00Z" },
       }));
@@ -67,7 +70,74 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
     }
   });
 
-  it.each([
+  it.skipIf(process.platform !== "win32").each([
+    ["empty", { code: 0, stdout: "Currently stored credentials:\r\n\r\n* NONE *\r\n", stderr: "", timedOut: false }, false],
+    ["unrelated targets", { code: 0, stdout: "    Target: LegacyGeneric:target=gemini:antigravity-other\r\n    Target: foo-gemini:antigravity\r\n", stderr: "", timedOut: false }, false],
+    ["unified entry", { code: 0, stdout: "    Target: LegacyGeneric:target=gemini:antigravity-unified\r\n", stderr: "", timedOut: false }, true],
+    ["legacy entry", { code: 0, stdout: "    Target: LegacyGeneric:target=gemini:antigravity\r\n", stderr: "", timedOut: false }, true],
+    ["timed out", { code: null, stdout: "", stderr: "", timedOut: true }, true],
+    ["unavailable", { code: 1, stdout: "", stderr: "error", timedOut: false }, true],
+  ] as const)("checks Windows Credential Manager when it is %s", async (_label, store, indeterminate) => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-wincred-"));
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "env").mockResolvedValue({ USERPROFILE: home, HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "" });
+    vi.mocked(antigravityBinary).mockResolvedValue("agy");
+    vi.mocked(run).mockClear().mockImplementation(async (command) => command === "agy" ? failure : store);
+    try {
+      if (indeterminate) await expect(adapter.identity(null)).rejects.toThrow("could not check the sign-in");
+      else {
+        await expect(adapter.identity(null)).resolves.toMatchObject({ signedIn: false });
+        const directory = join(home, ".gemini", "antigravity-cli");
+        await mkdir(directory, { recursive: true });
+        await writeFile(join(directory, "antigravity-oauth-token"), "fixture");
+        await expect(adapter.identity(null)).rejects.toThrow("could not check the sign-in");
+      }
+      expect(run).toHaveBeenCalledWith("cmdkey", ["/list"], expect.any(Object));
+    } finally {
+      await rm(home, { recursive: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "win32")("skips Windows Credential Manager when file token storage is forced", async () => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-win-file-only-"));
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "env").mockResolvedValue({ USERPROFILE: home, HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" });
+    vi.mocked(antigravityBinary).mockResolvedValue("agy");
+    vi.mocked(run).mockClear().mockImplementation(async (command) => command === "agy" ? failure : {
+      code: 0, stdout: "    Target: LegacyGeneric:target=gemini:antigravity-unified\r\n", stderr: "", timedOut: false,
+    });
+    try {
+      await expect(adapter.identity(null)).resolves.toMatchObject({ signedIn: false });
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally {
+      await rm(home, { recursive: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "linux")("checks both antigravity-unified and legacy antigravity in the desktop keyring", async () => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-desktop-unified-"));
+    const adapter = new AntigravityAdapter();
+    vi.spyOn(adapter, "env").mockResolvedValue({
+      HOME: home, SSH_CONNECTION: "", SSH_CLIENT: "", SSH_TTY: "", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "",
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture",
+    });
+    vi.mocked(antigravityBinary).mockResolvedValue("agy");
+    vi.mocked(run).mockClear().mockImplementation(async (command, args) => {
+      if (command === "agy") return failure;
+      const query = args.at(-1) ?? "";
+      return query.includes("antigravity-unified")
+        ? { code: 0, stdout: "([objectpath '/unified'], @ao [])", stderr: "", timedOut: false }
+        : { code: 0, stdout: "(@ao [], @ao [])", stderr: "", timedOut: false };
+    });
+    try {
+      await expect(adapter.identity(null)).rejects.toThrow("could not check the sign-in");
+      expect(run).toHaveBeenCalledWith("gdbus", expect.arrayContaining([expect.stringContaining("antigravity-unified")]), expect.any(Object));
+    } finally {
+      await rm(home, { recursive: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "linux").each([
     ["empty", { code: 0, stdout: "(@ao [], @ao [])\n", stderr: "", timedOut: false }, false],
     ["unlocked entry", { code: 0, stdout: "([objectpath '/item'], @ao [])", stderr: "", timedOut: false }, true],
     ["locked entry", { code: 0, stdout: "(@ao [], [objectpath '/item'])", stderr: "", timedOut: false }, true],
@@ -102,7 +172,7 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
     }
   });
 
-  it.each([
+  it.skipIf(process.platform !== "linux").each([
     ["explicitly selects file storage", { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" }],
     ["runs in an SSH session", { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "" }],
     // Not "could not check": that would list a CLI login that was never signed in ahead of a gateway.
@@ -127,7 +197,11 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-proxy-"));
     const adapter = new AntigravityAdapter();
     const proxy = { https_proxy: "", HTTPS_PROXY: "http://127.0.0.1:7890", no_proxy: "", NO_PROXY: "" };
-    vi.spyOn(adapter, "env").mockResolvedValue({ HOME: home, SSH_CONNECTION: "paseo", ...proxy });
+    vi.spyOn(adapter, "env").mockResolvedValue(
+      process.platform === "win32"
+        ? { USERPROFILE: home, HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", ...proxy }
+        : { HOME: home, SSH_CONNECTION: "paseo", ...proxy },
+    );
     vi.mocked(antigravityBinary).mockResolvedValue("agy");
     vi.mocked(run).mockResolvedValue(failure);
     const tunnel = { destroy: vi.fn() };
@@ -148,6 +222,8 @@ describe.skipIf(process.platform !== "linux")("Antigravity identity checks", () 
   });
 });
 
+const hasNodeSqlite = await import("node:sqlite").then(() => true, () => false);
+
 describe("Antigravity accounts", () => {
   it("reads the native conversation ID from Paseo's versioned persistence token", () => {
     const id = "7747ca9c-b8f8-4d73-8a25-3276c9cc53a3";
@@ -156,7 +232,7 @@ describe("Antigravity accounts", () => {
     expect(antigravityConversationId("plugin:invalid")).toBeNull();
     expect(antigravityConversationId('plugin:{"version":2,"data":{"conversationId":"unknown"}}')).toBeNull();
   });
-  it.skipIf(process.platform !== "linux" || spawnSync("sqlite3", ["-version"]).status !== 0)(
+  it.skipIf(!supported || spawnSync("sqlite3", ["-version"]).status !== 0)(
     "snapshots one conversation and refuses a newer or open destination",
     async () => {
       const { run: realRun } = await vi.importActual<typeof import("./process")>("./process");
@@ -171,7 +247,7 @@ describe("Antigravity accounts", () => {
         await mkdir(directory(from), { recursive: true });
         execFileSync("sqlite3", [db(from), "CREATE TABLE history (message); INSERT INTO history VALUES ('first');"]);
         expect(await copyAntigravityConversation(id, from, to)).toBe(true);
-        expect(execFileSync("sqlite3", [db(to), "SELECT message FROM history;"], { encoding: "utf8" })).toBe("first\n");
+        expect(execFileSync("sqlite3", [db(to), "SELECT message FROM history;"], { encoding: "utf8" }).replaceAll("\r\n", "\n")).toBe("first\n");
         // An untouched installed snapshot must not look newer than its own source.
         expect(await copyAntigravityConversation(id, from, to)).toBe(true);
         execFileSync("sqlite3", [db(from), "PRAGMA journal_mode=WAL;"]);
@@ -184,7 +260,7 @@ describe("Antigravity accounts", () => {
           const stale = new Date(Date.now() - 10000);
           await utimes(db(from), stale, stale);
           expect(await copyAntigravityConversation(id, from, to)).toBe(true);
-          expect(execFileSync("sqlite3", [db(to), "SELECT message FROM history;"], { encoding: "utf8" })).toBe("first\nfrom WAL\n");
+          expect(execFileSync("sqlite3", [db(to), "SELECT message FROM history;"], { encoding: "utf8" }).replaceAll("\r\n", "\n")).toBe("first\nfrom WAL\n");
         } finally {
           writer.stdin.end();
           await exited;
@@ -194,13 +270,84 @@ describe("Antigravity accounts", () => {
         expect(await copyAntigravityConversation(id, from, to)).toBe(false);
         const older = new Date(Date.now() - 1000);
         await utimes(db(to), older, older);
-        await writeFile(db(to) + "-wal", "");
+        // An idle open WAL connection on dest (not just an active write transaction) must be refused.
+        execFileSync("sqlite3", [db(to), "PRAGMA journal_mode=WAL;"]);
+        await utimes(db(to), older, older);
+        const destHolder = spawn("sqlite3", ["-batch", db(to)]);
+        const destExited = once(destHolder, "exit");
+        try {
+          const opened = once(destHolder.stdout, "data");
+          destHolder.stdin.write("SELECT count(*) FROM history;\n");
+          expect(String((await opened)[0]).trim()).toBe("2");
+          expect(await copyAntigravityConversation(id, from, to)).toBe(false);
+        } finally {
+          destHolder.stdin.end();
+          await destExited;
+        }
+        // A rollback journal on dest is never cleaned up.
+        await utimes(db(to), older, older);
+        await writeFile(db(to) + "-journal", "fixture");
         expect(await copyAntigravityConversation(id, from, to)).toBe(false);
+        await rm(db(to) + "-journal", { force: true });
+        // An orphaned 0-byte -wal left behind after a process exited without checkpointing is recovered.
+        await utimes(db(to), older, older);
+        await writeFile(db(to) + "-wal", "");
+        expect(await copyAntigravityConversation(id, from, to)).toBe(true);
       } finally {
         await rm(root, { recursive: true, force: true });
       }
     },
   );
+
+  it.skipIf(process.platform !== "linux" || !hasNodeSqlite)("snapshots and recovers orphaned WAL via built-in node:sqlite without the sqlite3 CLI", async () => {
+    vi.mocked(run).mockClear().mockResolvedValue({ code: null, stdout: "", stderr: "spawn sqlite3 ENOENT", timedOut: false });
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-node-sqlite-"));
+    try {
+      const id = "7747ca9c-b8f8-4d73-8a25-3276c9cc53a3";
+      const from = join(root, "from");
+      const to = join(root, "to");
+      const directory = (home: string) => join(home, ".gemini", "antigravity-cli", "conversations");
+      const dbPath = (home: string) => join(directory(home), `${id}.db`);
+      await mkdir(directory(from), { recursive: true });
+      const { DatabaseSync } = await import("node:sqlite");
+      const srcDb = new DatabaseSync(dbPath(from));
+      try {
+        srcDb.exec("PRAGMA journal_mode=WAL; CREATE TABLE history (message); INSERT INTO history VALUES ('via node:sqlite');");
+        expect(await copyAntigravityConversation(id, from, to)).toBe(true);
+        // Simulate realistic orphaned non-empty -wal/-shm sidecars older than src -> recovers and updates.
+        const walCopy = join(root, "wal-src.db");
+        const w = new DatabaseSync(walCopy);
+        try {
+          w.exec("PRAGMA journal_mode=WAL; CREATE TABLE history (message); INSERT INTO history VALUES ('older');");
+          await copyFile(walCopy, dbPath(to));
+          await copyFile(walCopy + "-wal", dbPath(to) + "-wal");
+          await copyFile(walCopy + "-shm", dbPath(to) + "-shm");
+        } finally {
+          w.close();
+        }
+        // Newer non-empty orphaned -wal on dest must be refused.
+        const future = new Date(Date.now() + 5000);
+        await utimes(dbPath(to) + "-wal", future, future);
+        expect(await copyAntigravityConversation(id, from, to)).toBe(false);
+        // Older non-empty orphaned -wal on dest is recovered and replaced with src.
+        const past = new Date(Date.now() - 5000);
+        await utimes(dbPath(to), past, past);
+        await utimes(dbPath(to) + "-wal", past, past);
+        expect(await copyAntigravityConversation(id, from, to)).toBe(true);
+      } finally {
+        srcDb.close();
+      }
+      expect(run).not.toHaveBeenCalled();
+      const dstDb = new DatabaseSync(dbPath(to), { readOnly: true });
+      try {
+        expect(dstDb.prepare("SELECT message FROM history").all()).toEqual([{ message: "via node:sqlite" }]);
+      } finally {
+        dstDb.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 
   it("recognizes the CLI's individual quota reply and reads its reset countdown", () => {
     const hit = detectAntigravityLimit({
@@ -279,6 +426,12 @@ describe("Antigravity accounts", () => {
     expect(builtInOff.custom).toBe("antigravity");
 
     expect(acpCommand("antigravity", base)).toBe("/home/me/.local/bin/agy");
+    expect(acpCommand("antigravity", { extends: "acp", command: ["C:/Users/me/AppData/Local/agy/bin/agy.exe", "acp", "--disable-telemetry"] }))
+      .toBe("C:/Users/me/AppData/Local/agy/bin/agy.exe");
+    if (process.platform === "win32") {
+      expect(acpCommand("antigravity", { extends: "acp", command: ["C:\\Users\\me\\AppData\\Local\\agy\\bin\\agy.exe", "acp", "--disable-telemetry"] }))
+        .toBe("C:\\Users\\me\\AppData\\Local\\agy\\bin\\agy.exe");
+    }
     expect(acpCommand("antigravity", { extends: "acp", command: ["cursor-agent", "acp"] })).toBeNull();
     expect(acpCommand("cursor", base)).toBeNull();
     expect(acpCommand("grok", base)).toBeNull();
@@ -328,16 +481,24 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux")("keeps the CLI environment and isolates the added sign-in", async () => {
+  it.skipIf(!supported)("keeps the CLI environment and isolates the added sign-in", async () => {
     const adapter = new AntigravityAdapter();
     expect(await adapter.env(null)).toEqual({});
-    expect(await adapter.env("/isolated")).toMatchObject({
-      HOME: "/isolated", SSH_CONNECTION: "paseo", GEMINI_API_KEY: "", GOOGLE_APPLICATION_CREDENTIALS: "",
-      AGY_LLM_GATEWAY_API_KEY: "", AGY_LLM_GATEWAY_URL: "",
-    });
+    expect(await adapter.env("/isolated")).toMatchObject(
+      process.platform === "win32"
+        ? {
+            USERPROFILE: "/isolated", HOME: "/isolated", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+            GEMINI_API_KEY: "", GOOGLE_APPLICATION_CREDENTIALS: "",
+            AGY_LLM_GATEWAY_API_KEY: "", AGY_LLM_GATEWAY_URL: "",
+          }
+        : {
+            HOME: "/isolated", SSH_CONNECTION: "paseo", GEMINI_API_KEY: "", GOOGLE_APPLICATION_CREDENTIALS: "",
+            AGY_LLM_GATEWAY_API_KEY: "", AGY_LLM_GATEWAY_URL: "",
+          },
+    );
   });
 
-  it.skipIf(process.platform !== "linux")("launches a gateway account with its own credentials and proxy", async () => {
+  it.skipIf(!supported)("launches a gateway account with its own credentials and proxy", async () => {
     const home = await mkdtemp(join(tmpdir(), "zerosub-agy-gateway-"));
     const adapter = new AntigravityAdapter();
     const baseUrl = "https://gateway.example.test";
@@ -351,10 +512,12 @@ describe("Antigravity accounts", () => {
       await expect(adapter.setApi(home, { ...config, baseUrl: "http://127.evil.test" })).rejects.toThrow("https://");
       await adapter.setApi(home, config);
       await adapter.setProxy(home, proxy);
-      expect((await stat(join(home, "zerosub-gateway.json"))).mode & 0o777).toBe(0o600);
+      if (process.platform !== "win32") expect((await stat(join(home, "zerosub-gateway.json"))).mode & 0o777).toBe(0o600);
       expect(await adapter.api(home)).toEqual({ baseUrl, keyHint: "-key" });
       expect(await adapter.env(home)).toMatchObject({
-        HOME: home, AGY_LLM_GATEWAY_URL: baseUrl, AGY_LLM_GATEWAY_API_KEY: key,
+        HOME: home,
+        ...(process.platform === "win32" ? { USERPROFILE: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" } : {}),
+        AGY_LLM_GATEWAY_URL: baseUrl, AGY_LLM_GATEWAY_API_KEY: key,
         AGY_LLM_GATEWAY_WIRE_PROTOCOL: "genai", GOOGLE_GEMINI_BASE_URL: "",
         HTTPS_PROXY: proxy,
       });
@@ -374,10 +537,13 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux")("routes the next Paseo agent through the account picked in ZeroSub", async () => {
+  it.skipIf(!supported)("routes the next Paseo agent through the account picked in ZeroSub", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-route-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
+    // Added homes link main's ~/.gemini/config: the test's own, never the real one.
+    vi.stubEnv("HOME", root);
+    vi.stubEnv("USERPROFILE", root);
     const store = new StateStore();
     const service = new Service({
       claude: missingAdapter("claude"), codex: missingAdapter("codex"), antigravity: new AntigravityAdapter(),
@@ -406,6 +572,8 @@ describe("Antigravity accounts", () => {
       expect(state.bindings["test-steer"]).toMatchObject({ accountId: id, source: "user" });
       expect(state.nextAgent.antigravity).toBeNull();
       expect(JSON.stringify(state)).not.toContain(gateway.key);
+      const home = state.accounts.find((account) => account.id === id)!.home!;
+      expect(await realpath(join(home, ".gemini", "config"))).toBe(await realpath(join(root, ".gemini", "config")));
       await store.update((draft) => {
         const gatewayAccount = draft.accounts.find((account) => account.id === id)!;
         draft.accounts.push({
@@ -425,6 +593,12 @@ describe("Antigravity accounts", () => {
       vi.unstubAllEnvs();
       await rm(root, { recursive: true, force: true, maxRetries: 5 });
     }
+  });
+
+  it("handles missing login binaries cleanly without leaving cancel timers behind", async () => {
+    const login = new AntigravityLogin(join(tmpdir(), "zerosub-nonexistent-agy-binary"), process.env);
+    await expect(login.finished).resolves.toEqual({ ok: false, message: "Could not start Antigravity sign-in." });
+    login.cancel();
   });
 
   it.skipIf(process.platform !== "linux")("passes the pasted code to the official login process", async () => {
@@ -472,12 +646,67 @@ describe("Antigravity accounts", () => {
       await expect(signedInAntigravityEmail(desktop)).resolves.toBe("desktop@example.test");
       await expect(signedInAntigravityEmail({ ...desktop, SSH_CONNECTION: "fixture" })).resolves.toBe("file@example.test");
       await expect(signedInAntigravityEmail({ ...env, GEMINI_API_KEY: "fixture" })).resolves.toBeNull();
+      // Unified token takes precedence over a stale legacy token file, including for enterprise auth.
+      await writeFile(join(dir, "antigravity-oauth-token-unified"), '{"auth_method":"enterprise","id_token_email":"corp@example.test"}');
+      await expect(signedInAntigravityEmail(env)).resolves.toBeNull();
+      await writeFile(join(dir, "antigravity-oauth-token-unified"), '{"auth_method":"consumer","id_token_email":"unified@example.test"}');
+      await expect(signedInAntigravityEmail(env)).resolves.toBe("unified@example.test");
     } finally {
       await rm(home, { recursive: true });
     }
   });
 
-  it.skipIf(process.platform !== "linux")("discovers a real CLI sign-in and pauses it when the same account is already used", async () => {
+  it.skipIf(process.platform !== "linux")("respects unified keyring precedence and bails on secret-tool errors", async () => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-secret-tool-"));
+    const desktop = { HOME: home, DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture" };
+    try {
+      // Enterprise unified entry must not fall through to a stale legacy consumer entry.
+      vi.mocked(run).mockClear().mockImplementation(async (_cmd, args) =>
+        args.includes("antigravity-unified")
+          ? { code: 0, stdout: '{"auth_method":"enterprise","id_token_email":"corp@example.test"}', stderr: "", timedOut: false }
+          : { code: 0, stdout: '{"auth_method":"consumer","id_token_email":"stale@example.test"}', stderr: "", timedOut: false },
+      );
+      await expect(signedInAntigravityEmail(desktop)).resolves.toBeNull();
+      expect(run).toHaveBeenCalledTimes(1);
+
+      // Missing unified entry falls back to legacy entry.
+      vi.mocked(run).mockClear().mockImplementation(async (_cmd, args) =>
+        args.includes("antigravity-unified")
+          ? { code: 1, stdout: "", stderr: "", timedOut: false }
+          : { code: 0, stdout: '{"auth_method":"consumer","id_token_email":"legacy@example.test"}', stderr: "", timedOut: false },
+      );
+      await expect(signedInAntigravityEmail(desktop)).resolves.toBe("legacy@example.test");
+      expect(run).toHaveBeenCalledTimes(2);
+
+      // Timeout or spawn error bails on the first call without doubling latency.
+      vi.mocked(run).mockClear().mockResolvedValue({ code: null, stdout: "", stderr: "", timedOut: true });
+      await expect(signedInAntigravityEmail(desktop)).resolves.toBeNull();
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally {
+      await rm(home, { recursive: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "win32")("reads the Windows file-backed token only when file token storage is forced", async () => {
+    const home = await mkdtemp(join(tmpdir(), "zerosub-agy-win-email-"));
+    const dir = join(home, ".gemini", "antigravity-cli");
+    try {
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "antigravity-oauth-token"), '{"auth_method":"consumer","id_token_email":"legacy@example.test"}');
+      await expect(signedInAntigravityEmail({ USERPROFILE: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" })).resolves.toBe("legacy@example.test");
+      // Enterprise unified token must not fall back to a stale legacy consumer token.
+      await writeFile(join(dir, "antigravity-oauth-token-unified"), '{"auth_method":"enterprise","id_token_email":"corp@example.test"}');
+      await expect(signedInAntigravityEmail({ USERPROFILE: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" })).resolves.toBeNull();
+      await writeFile(join(dir, "antigravity-oauth-token-unified"), '{"auth_method":"consumer","id_token_email":"unified@example.test"}');
+      await expect(signedInAntigravityEmail({ USERPROFILE: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" })).resolves.toBe("unified@example.test");
+      await expect(signedInAntigravityEmail({ USERPROFILE: home })).resolves.toBeNull();
+      await expect(signedInAntigravityEmail({ USERPROFILE: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", GEMINI_API_KEY: "fixture" })).resolves.toBeNull();
+    } finally {
+      await rm(home, { recursive: true });
+    }
+  });
+
+  it.skipIf(!supported)("discovers a real CLI sign-in and pauses it when the same account is already used", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-cli-discovery-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
@@ -551,10 +780,12 @@ describe("Antigravity accounts", () => {
     }
   });
 
-  it.skipIf(process.platform !== "linux")("keeps new agents off a gateway when the CLI sign-in couldn't be checked", async () => {
+  it.skipIf(!supported)("keeps new agents off a gateway when the CLI sign-in couldn't be checked", async () => {
     const root = await mkdtemp(join(tmpdir(), "zerosub-agy-unchecked-"));
     vi.stubEnv("PASEO_HOME", root);
     vi.stubEnv("ZEROSUB_LAUNCHER_DIR", join(root, "launchers"));
+    vi.stubEnv("HOME", root);
+    vi.stubEnv("USERPROFILE", root);
     const store = new StateStore();
     const adapter = new AntigravityAdapter();
     vi.spyOn(adapter, "available").mockResolvedValue({ ok: true, detail: null });
@@ -599,5 +830,199 @@ describe("Antigravity accounts", () => {
       { id: "agy-claude-and-gpt-models-5-hour", label: "5-hour · Claude and GPT models", usedPercent: 0.5, resetsAt: null },
     ]);
     expect(parseAntigravityUsage("<error>")).toEqual([]);
+  });
+
+  it("shares ~/.gemini/config (including dotfiles symlinks) and ~/.agents into fresh isolated homes and is idempotent", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-shared-config-"));
+    try {
+      const mainHome = join(root, "main");
+      const dotfilesConfig = join(root, "dotfiles-gemini-config");
+      const mainAgents = join(mainHome, ".agents", "skills", "custom-skill");
+      await mkdir(join(dotfilesConfig, "skills", "paseo"), { recursive: true });
+      await mkdir(join(mainHome, ".gemini"), { recursive: true });
+      await mkdir(mainAgents, { recursive: true });
+      await writeFile(join(dotfilesConfig, "mcp_config.json"), JSON.stringify({ mcpServers: { hvmcp: { command: "hvmcp" } } }));
+      await writeFile(join(dotfilesConfig, "config.json"), JSON.stringify({ userSettings: { verboseConversationSteps: true } }));
+      await writeFile(join(mainAgents, "SKILL.md"), "# custom");
+      // Main's ~/.gemini/config is itself a symlink (dotfiles setup); isolated home should link to its realpath.
+      await symlink(dotfilesConfig, join(mainHome, ".gemini", "config"), process.platform === "win32" ? "junction" : undefined);
+
+      const fresh = join(root, "fresh");
+      await syncAntigravitySharedConfig(fresh, mainHome);
+      expect((await lstat(join(fresh, ".gemini", "config"))).isSymbolicLink()).toBe(true);
+      expect(await realpath(join(fresh, ".gemini", "config"))).toBe(await realpath(dotfilesConfig));
+      expect(JSON.parse(await readFile(join(fresh, ".gemini", "config", "mcp_config.json"), "utf8"))).toEqual({
+        mcpServers: { hvmcp: { command: "hvmcp" } },
+      });
+      expect((await lstat(join(fresh, ".agents"))).isSymbolicLink()).toBe(true);
+      expect(await readFile(join(fresh, ".agents", "skills", "custom-skill", "SKILL.md"), "utf8")).toBe("# custom");
+
+      // Repeat call is a clean idempotent no-op.
+      await syncAntigravitySharedConfig(fresh, mainHome);
+      expect((await lstat(join(fresh, ".gemini", "config"))).isSymbolicLink()).toBe(true);
+      expect(await realpath(join(fresh, ".gemini", "config"))).toBe(await realpath(dotfilesConfig));
+
+      // Auto-creates main/.gemini/config when absent, and does not create .agents when main has none.
+      const emptyMain = join(root, "empty-main");
+      const fresh2 = join(root, "fresh2");
+      await syncAntigravitySharedConfig(fresh2, emptyMain);
+      expect((await stat(join(emptyMain, ".gemini", "config"))).isDirectory()).toBe(true);
+      expect((await lstat(join(fresh2, ".gemini", "config"))).isSymbolicLink()).toBe(true);
+      expect(await lstat(join(fresh2, ".agents")).catch(() => null)).toBeNull();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves main's shared ~/.gemini/config and ~/.agents when removeHome deletes an Antigravity account", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-remove-home-"));
+    const prevPaseo = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = root;
+    try {
+      const mainHome = join(root, "main");
+      const mainConfig = join(mainHome, ".gemini", "config");
+      const mainAgents = join(mainHome, ".agents", "skills", "demo");
+      await mkdir(mainConfig, { recursive: true });
+      await mkdir(mainAgents, { recursive: true });
+      await writeFile(join(mainConfig, "mcp_config.json"), JSON.stringify({ mcpServers: { hvmcp: { command: "hvmcp" } } }));
+      await writeFile(join(mainAgents, "SKILL.md"), "# keep");
+
+      const accountHome = join(root, "zerosub", "homes", "antigravity-deadbeef");
+      await mkdir(accountHome, { recursive: true });
+      await syncAntigravitySharedConfig(accountHome, mainHome);
+      expect((await lstat(join(accountHome, ".gemini", "config"))).isSymbolicLink()).toBe(true);
+
+      await removeHome(accountHome);
+      expect(await lstat(accountHome).catch(() => null)).toBeNull();
+      expect(JSON.parse(await readFile(join(mainConfig, "mcp_config.json"), "utf8"))).toEqual({
+        mcpServers: { hvmcp: { command: "hvmcp" } },
+      });
+      expect(await readFile(join(mainAgents, "SKILL.md"), "utf8")).toBe("# keep");
+    } finally {
+      if (prevPaseo === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = prevPaseo;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("upgrades untouched default agy stubs and preserves any user customizations", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-stub-upgrade-"));
+    try {
+      const mainHome = join(root, "main");
+      const mainConfig = join(mainHome, ".gemini", "config");
+      await mkdir(mainConfig, { recursive: true });
+      await writeFile(join(mainConfig, "mcp_config.json"), JSON.stringify({ mcpServers: { hvmcp: { command: "hvmcp" } } }));
+
+      // Untouched default stubs (0-byte mcp_config.json, swarm enabled:true, empty plugins/skills/sidecars, default project) upgrade to link.
+      const legacy = join(root, "legacy");
+      const legacyConfig = join(legacy, ".gemini", "config");
+      await mkdir(join(legacyConfig, "plugins"), { recursive: true });
+      await mkdir(join(legacyConfig, "skills"), { recursive: true });
+      await mkdir(join(legacyConfig, "sidecars"), { recursive: true });
+      await mkdir(join(legacyConfig, "projects"), { recursive: true });
+      await writeFile(join(legacyConfig, ".migrated"), "");
+      await writeFile(join(legacyConfig, "mcp_config.json"), "");
+      await writeFile(join(legacyConfig, "config.json"), JSON.stringify({ plugins: { swarm: { enabled: true } } }));
+      await writeFile(join(legacyConfig, "projects", "default-cli-project.json"), JSON.stringify({
+        id: "default-cli-project",
+        name: "CLI Project",
+        projectResources: {},
+      }));
+      await syncAntigravitySharedConfig(legacy, mainHome);
+      expect((await lstat(legacyConfig)).isSymbolicLink()).toBe(true);
+      expect(JSON.parse(await readFile(join(legacyConfig, "mcp_config.json"), "utf8"))).toEqual({
+        mcpServers: { hvmcp: { command: "hvmcp" } },
+      });
+
+      // Any customization inside .gemini/config must NOT be overwritten.
+      const customCases: Array<{ name: string; setup: (dir: string) => Promise<void> }> = [
+        { name: "custom-mcp", setup: (d) => writeFile(join(d, "mcp_config.json"), JSON.stringify({ mcpServers: { localOnly: { command: "foo" } } })) },
+        { name: "swarm-disabled", setup: (d) => writeFile(join(d, "config.json"), JSON.stringify({ plugins: { swarm: { enabled: false } } })) },
+        { name: "extra-config-key", setup: (d) => writeFile(join(d, "config.json"), JSON.stringify({ userSettings: { verboseConversationSteps: true } })) },
+        { name: "non-empty-plugins", setup: async (d) => { await mkdir(join(d, "plugins", "my-plugin"), { recursive: true }); } },
+        { name: "extra-project-file", setup: async (d) => { await mkdir(join(d, "projects"), { recursive: true }); await writeFile(join(d, "projects", "custom.json"), "{}"); } },
+        { name: "unknown-file", setup: (d) => writeFile(join(d, "hooks.json"), "{}") },
+        { name: "non-empty-migrated", setup: (d) => writeFile(join(d, ".migrated"), "1") },
+        { name: "symlink-child", setup: async (d) => { await symlink(mainConfig, join(d, "plugins"), process.platform === "win32" ? "junction" : undefined); } },
+      ];
+      for (const tc of customCases) {
+        const home = join(root, tc.name);
+        const cfg = join(home, ".gemini", "config");
+        await mkdir(cfg, { recursive: true });
+        await tc.setup(cfg);
+        await syncAntigravitySharedConfig(home, mainHome);
+        expect((await lstat(cfg)).isSymbolicLink(), tc.name).toBe(false);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("handles stale/broken links, invalid mainConfig, dangling .agents cleanup, and same-dir aliases safely", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-edge-cases-"));
+    try {
+      const mainHome = join(root, "main");
+      const mainConfig = join(mainHome, ".gemini", "config");
+      const mainAgents = join(mainHome, ".agents");
+      await mkdir(mainConfig, { recursive: true });
+      await mkdir(mainAgents, { recursive: true });
+      await writeFile(join(mainConfig, "mcp_config.json"), "");
+
+      // Stale symlink at <home>/.gemini/config pointing elsewhere is replaced.
+      const otherDir = join(root, "other");
+      await mkdir(otherDir, { recursive: true });
+      const staleHome = join(root, "stale");
+      await mkdir(join(staleHome, ".gemini"), { recursive: true });
+      await symlink(otherDir, join(staleHome, ".gemini", "config"), process.platform === "win32" ? "junction" : undefined);
+      await syncAntigravitySharedConfig(staleHome, mainHome);
+      expect(await realpath(join(staleHome, ".gemini", "config"))).toBe(await realpath(mainConfig));
+
+      // Dangling .agents link is cleaned up if main/.agents disappears, while a real .agents directory stays untouched.
+      expect((await lstat(join(staleHome, ".agents"))).isSymbolicLink()).toBe(true);
+      const ownAgentsHome = join(root, "own-agents");
+      await mkdir(join(ownAgentsHome, ".agents"), { recursive: true });
+      await writeFile(join(ownAgentsHome, ".agents", "keep.txt"), "mine");
+      await rm(mainAgents, { recursive: true, force: true });
+      await syncAntigravitySharedConfig(staleHome, mainHome);
+      expect(await lstat(join(staleHome, ".agents")).catch(() => null)).toBeNull();
+      await syncAntigravitySharedConfig(ownAgentsHome, mainHome);
+      expect(await readFile(join(ownAgentsHome, ".agents", "keep.txt"), "utf8")).toBe("mine");
+
+      // Symlinked alias to mainHome or <home>/.gemini -> main/.gemini never deletes mainConfig.
+      const homeAlias = join(root, "main-alias");
+      await symlink(mainHome, homeAlias, process.platform === "win32" ? "junction" : undefined);
+      await syncAntigravitySharedConfig(homeAlias, mainHome);
+      expect((await lstat(mainConfig)).isDirectory()).toBe(true);
+      expect((await lstat(mainConfig)).isSymbolicLink()).toBe(false);
+
+      const geminiAliasHome = join(root, "gemini-alias");
+      await mkdir(geminiAliasHome, { recursive: true });
+      await symlink(join(mainHome, ".gemini"), join(geminiAliasHome, ".gemini"), process.platform === "win32" ? "junction" : undefined);
+      await syncAntigravitySharedConfig(geminiAliasHome, mainHome);
+      expect((await lstat(mainConfig)).isDirectory()).toBe(true);
+      expect((await lstat(mainConfig)).isSymbolicLink()).toBe(false);
+
+      // Broken symlink or regular file at main/.gemini/config is skipped gracefully without throwing.
+      const brokenMain = join(root, "broken-main");
+      await mkdir(join(brokenMain, ".gemini"), { recursive: true });
+      await writeFile(join(brokenMain, ".gemini", "config"), "not-a-dir");
+      const targetHome = join(root, "target-home");
+      await expect(syncAntigravitySharedConfig(targetHome, brokenMain)).resolves.toBeUndefined();
+      expect(await lstat(join(targetHome, ".gemini", "config")).catch(() => null)).toBeNull();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(!supported)("prepareHome honors wanted() cancellation without creating the home or throwing", async () => {
+    const root = await mkdtemp(join(tmpdir(), "zerosub-agy-wanted-"));
+    try {
+      const adapter = new AntigravityAdapter();
+      const unwanted = join(root, "deleted-account");
+      await expect(adapter.prepareHome(unwanted, async () => false)).resolves.toBeUndefined();
+      expect(await lstat(unwanted).catch(() => null)).toBeNull();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
